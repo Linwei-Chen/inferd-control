@@ -1,23 +1,55 @@
 --- a/vision.py
 +++ b/vision.py
-@@ -4,7 +4,7 @@
+@@ -4,7 +4,8 @@
  #             can tell different images apart; inferd takes these rows' embeddings from `embeds`),
  #   embeds  - bf16 [n_image_tokens, hidden] image features in prompt order,
  #   mrope   - interleaved M-RoPE positions [L, 3] (t, h, w), and rope_delta for the generated tokens.
 -import base64, glob, hashlib, io, json, types, urllib.request
 +import base64, glob, hashlib, io, json, sys, time, types, urllib.request
++from copy import copy
  
  import mlx.core as mx
  # Keep MLX's buffer cache small: the vision tower shares the GPU with inferd, whose KV pool is sized to the budget
-@@ -17,6 +17,7 @@
+@@ -17,6 +18,7 @@
  from mlx_vlm.models.qwen3_5 import config as qcfg, language as qlang, vision as qvis
  
  import image_decode  # this directory (serve.py puts it on sys.path)
-+from vision_feature_cache import VisionFeatureCache, vision_activity
++from vision_feature_cache import CachedImage, VisionFeatureCache, vision_activity
  
  
  MAX_IMAGE_BYTES = 32 << 20
-@@ -166,8 +167,26 @@
+@@ -70,7 +72,7 @@
+         raise ValueError(f"invalid base64 image data: {e}") from None
+ 
+ 
+-def load_image(url, budget=None):
++def _read_image_data(url, budget):
+     """Inline data: URLs always; http(s) only with INFERD_IMAGE_URLS=1; local paths only with INFERD_IMAGE_FILES=1.
+     Both off by default: a caller-supplied path or URL let the server read local files or reach internal hosts
+     (Codex review F12). `budget` (a Budget) enforces the per-request totals."""
+@@ -97,6 +99,10 @@
+     if len(data) > limit:
+         raise ValueError(f"image larger than {limit >> 20} MiB" if limit == MAX_IMAGE_BYTES else
+                          f"images exceed the per-request budget of {budget.max_bytes >> 20} MiB")
++    return data
++
++
++def _decode_image(data, budget):
+     # Decoded only as PNG / JPEG / WebP / GIF, in a killable child process by default (image_decode.py; Codex review
+     # 2026-11-04, R01): the data: URL's media type does not restrict the decoder, the allowlist does.
+     remaining = None if budget is None else budget.max_pixels - budget.pixels
+@@ -112,6 +118,10 @@
+     return img
+ 
+ 
++def load_image(url, budget=None):
++    return _decode_image(_read_image_data(url, budget), budget)
++
++
+ def image_keys(digest, n, vocab):
+     """n prefix-cache key ids for one image, all in [vocab, vocab + 2^24): consecutive 24-bit pieces of a SHAKE-256
+     stream over the image's full identity digest. The ids of an image of n >= 11 tokens carry 264 bits of the hash
+@@ -166,34 +176,90 @@
                                                        "vocab": self.vocab, "image_token": self.image_token},
                                                       sort_keys=True, default=str).encode()).digest()
  
@@ -31,6 +63,7 @@
 +
      def prepare(self, messages, tools=None, **template_kw):
          """OpenAI chat messages with image parts -> (tokens, embeds bytes, mrope flat list, rope_delta)."""
+-        images, msgs, budget = [], [], Budget()
 +        image_count = sum(
 +            part.get("type") in ("image_url", "image")
 +            for message in messages if isinstance(message.get("content"), list)
@@ -39,12 +72,75 @@
 +        with vision_activity.track(image_count) as report:
 +            return self._prepare(messages, tools, template_kw, report)
 +
++    def _tokenize_with_cached_grids(self, text, images, records, prepared):
++        """沿用 Qwen 的分词和图片占位符，只对缺少网格的图片执行预处理。"""
++        proc = copy(self.proc)
++        # ProcessorMixin 会先校验输入布局。复用图用一个小的 PIL 占位，
++        # 其像素从不传给图片处理器。
++        placeholder = Image.new("RGB", (1, 1))
++        inputs = [img if img is not None else placeholder for img in images]
++
++        def process_missing(_images, **kwargs):
++            grids = [record.grid if record is not None else None for record in records]
++            result = {}
++            if prepared:
++                result = dict(self.proc.image_processor([images[i] for i in prepared], **kwargs))
++                for i, grid in zip(prepared, result["image_grid_thw"], strict=True):
++                    grids[i] = grid
++            result["image_grid_thw"] = np.asarray(grids, dtype=np.int64)
++            replacements = [proc.replace_image_token(result, i, **kwargs) for i in range(len(grids))]
++            return result, replacements
++
++        proc._process_images = process_missing
++        return proc(text=[text], images=inputs, return_tensors="np")
++
 +    def _prepare(self, messages, tools, template_kw, report):
 +        started = time.perf_counter()
-         images, msgs, budget = [], [], Budget()
++        images, sources, records, msgs, budget = [], [], [], [], Budget()
++        # 仅对已验证的 Qwen 处理器接入其图片钩子，其他处理器沿用完整预处理。
++        cls = type(self.proc)
++        reuse = (self.feature_cache.max_bytes > 0
++                 and cls.__module__ == "transformers.models.qwen3_vl.processing_qwen3_vl"
++                 and cls.__name__ == "Qwen3VLProcessor"
++                 and callable(getattr(self.proc, "_process_images", None)))
          for m in messages:
              c = m.get("content")
-@@ -190,10 +209,6 @@
+             if isinstance(c, list):
+                 parts = []
+                 for p in c:
+                     if p.get("type") == "image_url":
+-                        u = p["image_url"]["url"] if isinstance(p["image_url"], dict) else p["image_url"]
+-                        images.append(load_image(u, budget))
+-                        parts.append({"type": "image"})
++                        url = p["image_url"]["url"] if isinstance(p["image_url"], dict) else p["image_url"]
+                     elif p.get("type") == "image":
+-                        images.append(load_image(p.get("image") or p.get("url"), budget))
+-                        parts.append({"type": "image"})
++                        url = p.get("image") or p.get("url")
+                     else:
+                         parts.append(p)
++                        continue
++                    data = _read_image_data(url, budget)
++                    source = hashlib.sha256(data).digest() if reuse else None
++                    record = self.feature_cache.find_source(source) if source is not None else None
++                    if record is None:
++                        images.append(_decode_image(data, budget))
++                    else:
++                        budget.add(len(data), record.pixels)
++                        images.append(None)
++                    sources.append(source)
++                    records.append(record)
++                    parts.append({"type": "image"})
+                 m = dict(m, content=parts)
+             msgs.append(m)
+         text = self.proc.apply_chat_template(msgs, tools=tools, add_generation_prompt=True, tokenize=False, **template_kw)
+-        enc = self.proc(text=[text], images=images, return_tensors="np")
++        prepared = [i for i, img in enumerate(images) if img is not None]
++        early_hits = len(images) - len(prepared)
++        if early_hits:
++            enc = self._tokenize_with_cached_grids(text, images, records, prepared)
++        else:
++            enc = self.proc(text=[text], images=images, return_tensors="np")
          ids = np.array(enc["input_ids"])[0].astype(np.int64)
          grid_np = np.array(enc["image_grid_thw"])
          grid = mx.array(grid_np)
@@ -55,7 +151,7 @@
          # Content-keyed ids for the pad rows: image k's tokens -> image_keys(full identity of image k), so the prefix
          # cache (which matches token ids) tells images apart by their full content, size and preprocessing.
          tokens = ids.copy()
-@@ -202,12 +217,39 @@
+@@ -202,12 +268,50 @@
          if len(grid_np) != len(images):
              raise ValueError(f"processor returned {len(grid_np)} image grids for {len(images)} images")
          start = 0
@@ -65,7 +161,14 @@
              if start + n > len(pads):
                  raise ValueError("image pad tokens do not match the image grids")
 -            tokens[pads[start:start + n]] = image_keys(image_identity(images[k], g, self.prep_digest), n, self.vocab)
-+            key = image_identity(images[k], g, self.prep_digest)
++            record = records[k]
++            if record is None:
++                key = image_identity(images[k], g, self.prep_digest)
++                if sources[k] is not None:
++                    width, height = images[k].size
++                    records[k] = CachedImage(key, width * height, tuple(map(int, g)))
++            else:
++                key = record.key
 +            keys.append(key)
 +            tokens[pads[start:start + n]] = image_keys(key, n, self.vocab)
              start += n
@@ -86,9 +189,10 @@
 +            report("encoding", hits=hits, encoded=count)
 +
 +        hits_before = self.feature_cache.stats["hits"]
-+        emb = self.feature_cache.encode(np.asarray(enc["pixel_values"]), grid_np, keys, merge, encode,
-+                                        on_encoding=on_encoding)
-+        report("finalizing", hits=self.feature_cache.stats["hits"] - hits_before, encoded=encoded_count)
++        emb = self.feature_cache.encode(np.asarray(enc.get("pixel_values", ())), grid_np, keys, merge, encode,
++                                        on_encoding=on_encoding, prepared=prepared if early_hits else None)
++        report("finalizing", hits=self.feature_cache.stats["hits"] - hits_before, encoded=encoded_count,
++               early_hits=early_hits)
 +        pos, delta = qlang.LanguageModel.get_rope_index(self.rope, mx.array(ids[None]), grid, None, None)
 +        mx.eval(pos, delta)
 +        print(f"[vision-cache] images={len(images)} encoded={encoded_count} "
@@ -96,4 +200,7 @@
 +              f"tower_ms={tower_ms:.1f} prepare_ms={(time.perf_counter() - started) * 1000:.1f}",
 +              file=sys.stderr, flush=True)
          mrope = np.array(pos)[:, 0, :].T.reshape(-1).astype(int).tolist()  # [L, 3] flattened
++        for index in prepared:
++            if sources[index] is not None:
++                self.feature_cache.remember_source(sources[index], records[index])
          return tokens.tolist(), emb, mrope, int(np.array(delta).reshape(-1)[0])

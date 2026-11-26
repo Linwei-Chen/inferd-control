@@ -2,6 +2,7 @@
 
 from collections import OrderedDict
 from contextlib import contextmanager
+from dataclasses import dataclass
 from itertools import accumulate, count
 import os
 import time
@@ -48,6 +49,13 @@ class VisionActivity:
 vision_activity = VisionActivity()
 
 
+@dataclass(frozen=True)
+class CachedImage:
+    key: bytes
+    pixels: int
+    grid: tuple[int, int, int]
+
+
 class VisionFeatureCache:
     """请求由 inferd 现有视觉锁串行处理。监控读取最新完成请求的快照。"""
 
@@ -58,6 +66,8 @@ class VisionFeatureCache:
         self.policy = policy
         self.retained_bytes = 0
         self.entries = OrderedDict()
+        self.source_images = {}
+        self.sources_by_feature = {}
         self.evictions = 0
         self.stats = self._stats(0, 0, 0)
 
@@ -87,17 +97,31 @@ class VisionFeatureCache:
                                  self.stats["encoded"] + encoded)
         return output
 
+    def find_source(self, digest):
+        return self.source_images.get(digest)
+
+    def remember_source(self, digest, record):
+        # 每份缓存特征只保存一个原始字节指纹，跟特征一起淘汰。
+        if record.key in self.entries:
+            previous = self.sources_by_feature.get(record.key)
+            if previous != digest:
+                self.source_images.pop(previous, None)
+            self.sources_by_feature[record.key] = digest
+            self.source_images[digest] = record
+
     def _remember(self, key, feature):
         if len(feature) > self.max_bytes:
             return
         while self.retained_bytes + len(feature) > self.max_bytes:
-            _, removed = self.entries.popitem(last=False)
+            evicted, removed = self.entries.popitem(last=False)
+            source = self.sources_by_feature.pop(evicted, None)
+            self.source_images.pop(source, None)
             self.retained_bytes -= len(removed)
             self.evictions += 1
         self.entries[key] = feature
         self.retained_bytes += len(feature)
 
-    def encode(self, pixels, grid, keys, merge, run_tower, on_encoding=None):
+    def encode(self, pixels, grid, keys, merge, run_tower, on_encoding=None, *, prepared=None):
         """只编码缺少特征的图片，按原始提示中的图片顺序返回。"""
         def encode_batch(batch_pixels, batch_grid, hits):
             if on_encoding is not None:
@@ -107,8 +131,13 @@ class VisionFeatureCache:
         if not self.max_bytes:
             return self._complete(encode_batch(pixels, grid, 0).tobytes(), len(keys), 0, len(grid))
         patch_counts = np.prod(grid, axis=1, dtype=np.int64)
+        sparse = prepared is not None
+        prepared = list(range(len(keys))) if prepared is None else prepared
+        available = patch_counts[prepared]
         if (np.any(patch_counts <= 0) or np.any(patch_counts % merge)
-                or len(pixels) != patch_counts.sum()):
+                or len(pixels) != available.sum()):
+            if sparse:
+                raise ValueError("新图的像素数据与网格不匹配")
             return self._complete(encode_batch(pixels, grid, 0).tobytes(), len(keys), 0, len(grid))
 
         features = {}
@@ -125,11 +154,12 @@ class VisionFeatureCache:
 
         if missing:
             indices = list(missing.values())
-            if len(indices) == len(keys):
-                encoded = encode_batch(pixels, grid, hits)
+            if indices == prepared:
+                encoded = encode_batch(pixels, grid[indices], hits)
             else:
-                offsets = list(accumulate(map(int, patch_counts), initial=0))
-                selected = np.concatenate([pixels[offsets[i]:offsets[i + 1]] for i in indices])
+                offsets = list(accumulate(map(int, available), initial=0))
+                chunks = {i: pixels[offsets[j]:offsets[j + 1]] for j, i in enumerate(prepared)}
+                selected = np.concatenate([chunks[i] for i in indices])
                 encoded = encode_batch(selected, grid[indices], hits)
             feature_counts = [int(patch_counts[i]) // merge for i in indices]
             if encoded.ndim != 2 or len(encoded) != sum(feature_counts):

@@ -31,7 +31,7 @@ Open **模型与设置**, choose a compatible model, preview, and start it. The 
 
 ## What the patches do
 
-**Vision cache.** Stores already-computed BF16 image embeddings in RAM. When a client resends old screenshots, only cache misses run through the vision tower. The app exposes a byte limit, LRU or FIFO, and live image activity. Decoding and preprocessing still run, and restarting clears the visual cache.
+**Vision cache.** Stores already-computed BF16 image embeddings in RAM. When a client resends old screenshots, only cache misses run through the vision tower. The app exposes a byte limit, LRU or FIFO, and live image activity. With the Qwen3VL processor, byte-identical image files with warm entries also skip image decoding and resizing. File bytes, image count and pixel limits still apply. Restarting clears the visual cache.
 
 **Prefill telemetry.** The native scheduler reports successful prompt rows and step time. The front end consumes these progress records for local monitoring, while OpenAI-compatible clients receive standard response events.
 
@@ -41,9 +41,13 @@ Open **模型与设置**, choose a compatible model, preview, and start it. The 
 python3 -m pip install numpy
 python3 -m unittest -v test_vision_feature_cache
 swiftc -typecheck -parse-as-library InferdMenu.swift
+PYTHONPATH="$HOME/.local/opt/inferd-0.4.5-panel/frontend" \
+  "$HOME/.venvs/inferd/bin/python" tools/test_vision_source_cache.py
 ```
 
 To benchmark the patched app on an idle server with the Flash-Next oQ4e preset, run `tools/benchmark_vision.py` under inferd's Python environment. It sends generated screenshots and writes local measurements. Select one or more stages (`single`, `parallel`, `mixed`, `long`) after the output JSON filename.
+
+See the [19- and 47-image benchmark](docs/vision-cache-benchmark.md) for the pre-decode comparison and reproduction steps.
 
 ## License
 

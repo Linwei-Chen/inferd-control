@@ -6,7 +6,7 @@ from threading import Event, Thread
 
 import numpy as np
 
-from vision_feature_cache import VisionActivity, VisionFeatureCache
+from vision_feature_cache import CachedImage, VisionActivity, VisionFeatureCache
 
 
 class VisionFeatureCacheTest(unittest.TestCase):
@@ -176,6 +176,37 @@ class VisionFeatureCacheTest(unittest.TestCase):
             with activity.track(1):
                 pass
         self.assertEqual([row["id"] for row in activity.snapshot()["recent"]], [6, 5, 4])
+
+    def test_source_index_follows_feature_eviction_and_rebinding(self):
+        cache = VisionFeatureCache(4)
+        record = CachedImage(b"a", 16, (1, 2, 2))
+        cache.remember_source(b"a-original", record)
+        self.assertIsNone(cache.find_source(b"a-original"))
+        self.encode(cache, b"a")
+        cache.remember_source(b"a-original", record)
+        self.assertEqual(cache.find_source(b"a-original"), record)
+        cache.remember_source(b"a-repacked", record)
+        self.assertIsNone(cache.find_source(b"a-original"))
+        self.assertEqual(cache.find_source(b"a-repacked"), record)
+        self.images[b"d"] = (np.full((4, 2), 44), [1, 2, 2])
+        self.encode(cache, b"d")
+        self.assertIsNone(cache.find_source(b"a-repacked"))
+        self.assertFalse(cache.sources_by_feature)
+
+    def test_only_prepared_images_have_pixel_rows(self):
+        cache = VisionFeatureCache(64)
+        self.encode(cache, b"a", b"b")
+        original = self.encode(VisionFeatureCache(0), b"b", b"c", b"a", b"c")
+        self.calls.clear()
+        pixels = np.concatenate([self.images[b"c"][0]] * 2)
+        grid = np.array([self.images[key][1] for key in (b"b", b"c", b"a", b"c")])
+        result = cache.encode(pixels, grid, [b"b", b"c", b"a", b"c"], 4, self.tower, prepared=[1, 3])
+        self.assertEqual(result, original)
+        self.assertEqual(self.calls, [([33]*16, [[1, 4, 4]])])
+        self.calls.clear()
+        repeated = cache.encode(np.array([]), grid, [b"b", b"c", b"a", b"c"], 4, self.tower, prepared=[])
+        self.assertEqual(repeated, original)
+        self.assertEqual(self.calls, [])
 
 
 if __name__ == "__main__":
