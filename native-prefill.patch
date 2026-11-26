@@ -1,0 +1,74 @@
+--- a/src/scheduler.h
++++ b/src/scheduler.h
+@@ -90,6 +90,10 @@
+   std::string reason;
+   int prompt_tokens = 0, completion_tokens = 0, cached_tokens = 0;
+   std::string extra;  // raw JSON members appended to the done event (agent contexts: ,"ctx":{...})
++  int prefill_rows = 0, prefill_pos = 0;
++  double prefill_ms = 0, prefill_total_ms = 0;
++  uint64_t prefill_total_rows = 0;
++  bool prefill_mixed = false;
+ };
+ 
+ struct PrefixCache {
+@@ -261,6 +265,8 @@
+     return r;
+   }
+   uint64_t stat_cycles = 0, stat_committed = 0, stat_preempted = 0;
++  uint64_t panel_prefill_rows = 0;
++  double panel_prefill_ms = 0;
+   // Speculative sampling (R03): rows committed by sampled sequences, rows of those the host sampled (nucleus beyond the
+   // GPU's K candidates), sampled requests not speculated because the GPU sampler cannot draw them exactly.
+   uint64_t stat_spec_sampled_rows = 0, stat_spec_host_rows = 0, stat_spec_refused = 0;
+@@ -1946,6 +1952,34 @@
+       }
+       fprintf(stderr, "mtp ids check: %ld rows, %ld wrong ids in the step, %ld wrong from the GPU hash\n", rows, bad_fix, bad_all);
+     }
++    // Report input rows after a successful GPU step. Replays only count rows in the original prompt.
++    const bool mixed = std::any_of(who.begin(), who.end(), [&](int index) { return running[index].decoding(); });
++    const double prefill_ms = std::chrono::duration<double, std::milli>(
++        std::chrono::steady_clock::now() - t_plan).count();
++    auto input_rows = [&](size_t j) {
++      const Seq& s = running[who[j]];
++      return s.decoding() ? 0 : std::max(0, std::min(counts[j], (int)s.req.prompt.size() - work[j].pos0));
++    };
++    int batch_prefill_rows = 0;
++    for (size_t j = 0; j < who.size(); j++) batch_prefill_rows += input_rows(j);
++    if (batch_prefill_rows > 0) {
++      panel_prefill_rows += batch_prefill_rows;
++      panel_prefill_ms += prefill_ms;
++    }
++    for (size_t j = 0; j < who.size(); j++) {
++      const int rows = input_rows(j);
++      if (rows == 0) continue;
++      const Seq& s = running[who[j]];
++      Event progress{s.req.id};
++      progress.prefill_rows = rows;
++      progress.prefill_pos = work[j].pos0 + rows;
++      progress.cached_tokens = s.cached;
++      progress.prefill_ms = prefill_ms;
++      progress.prefill_total_rows = panel_prefill_rows;
++      progress.prefill_total_ms = panel_prefill_ms;
++      progress.prefill_mixed = mixed;
++      emit(progress);
++    }
+     // Commit: speculative blocks keep their accepted prefix plus the bonus token; everything else keeps all rows
+     // and samples one token after its last row.
+     std::vector<std::pair<int, std::string>> done;
+--- a/tools/server.mm
++++ b/tools/server.mm
+@@ -554,7 +554,13 @@
+       auto out_progress = std::chrono::steady_clock::now();
+       sch.emit = [&](const Event& e) {
+         char b[384];
+-        if (!e.done && e.extra.empty()) {
++        if (e.prefill_rows) {
++          snprintf(b, sizeof b, "{\"id\":%llu,\"prefill_rows\":%d,\"prefill_pos\":%d,\"prefill_cached\":%d,"
++                   "\"prefill_ms\":%.3f,\"prefill_mixed\":%s,\"prefill_total_rows\":%llu,\"prefill_total_ms\":%.3f}\n",
++                   (unsigned long long)e.id, e.prefill_rows, e.prefill_pos, e.cached_tokens, e.prefill_ms,
++                   e.prefill_mixed ? "true" : "false", (unsigned long long)e.prefill_total_rows,
++                   e.prefill_total_ms);
++        } else if (!e.done && e.extra.empty()) {
+           snprintf(b, sizeof b, "{\"id\":%llu,\"t\":[%d]}\n", (unsigned long long)e.id, e.tokens[0]);
+         } else if (!e.done) {  // a token with logprobs (",\"lp\":[...]")
+           snprintf(b, sizeof b, "{\"id\":%llu,\"t\":[%d]", (unsigned long long)e.id, e.tokens[0]);

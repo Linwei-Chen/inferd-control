@@ -1,0 +1,99 @@
+--- a/vision.py
++++ b/vision.py
+@@ -4,7 +4,7 @@
+ #             can tell different images apart; inferd takes these rows' embeddings from `embeds`),
+ #   embeds  - bf16 [n_image_tokens, hidden] image features in prompt order,
+ #   mrope   - interleaved M-RoPE positions [L, 3] (t, h, w), and rope_delta for the generated tokens.
+-import base64, glob, hashlib, io, json, types, urllib.request
++import base64, glob, hashlib, io, json, sys, time, types, urllib.request
+ 
+ import mlx.core as mx
+ # Keep MLX's buffer cache small: the vision tower shares the GPU with inferd, whose KV pool is sized to the budget
+@@ -17,6 +17,7 @@
+ from mlx_vlm.models.qwen3_5 import config as qcfg, language as qlang, vision as qvis
+ 
+ import image_decode  # this directory (serve.py puts it on sys.path)
++from vision_feature_cache import VisionFeatureCache, vision_activity
+ 
+ 
+ MAX_IMAGE_BYTES = 32 << 20
+@@ -166,8 +167,26 @@
+                                                       "vocab": self.vocab, "image_token": self.image_token},
+                                                      sort_keys=True, default=str).encode()).digest()
+ 
++        self.feature_cache = VisionFeatureCache.from_env()
++
++    def _encode_images(self, pixels, grid):
++        feats, _ = self.model(mx.array(pixels), mx.array(grid))
++        feats = feats.astype(mx.bfloat16)
++        mx.eval(feats)
++        return np.array(feats.view(mx.uint16)).astype("<u2", copy=False)
++
+     def prepare(self, messages, tools=None, **template_kw):
+         """OpenAI chat messages with image parts -> (tokens, embeds bytes, mrope flat list, rope_delta)."""
++        image_count = sum(
++            part.get("type") in ("image_url", "image")
++            for message in messages if isinstance(message.get("content"), list)
++            for part in message["content"] if isinstance(part, dict)
++        )
++        with vision_activity.track(image_count) as report:
++            return self._prepare(messages, tools, template_kw, report)
++
++    def _prepare(self, messages, tools, template_kw, report):
++        started = time.perf_counter()
+         images, msgs, budget = [], [], Budget()
+         for m in messages:
+             c = m.get("content")
+@@ -190,10 +209,6 @@
+         ids = np.array(enc["input_ids"])[0].astype(np.int64)
+         grid_np = np.array(enc["image_grid_thw"])
+         grid = mx.array(grid_np)
+-        feats, _ = self.model(mx.array(np.array(enc["pixel_values"])), grid)
+-        feats = feats.astype(mx.bfloat16)
+-        pos, delta = qlang.LanguageModel.get_rope_index(self.rope, mx.array(ids[None]), grid, None, None)
+-        mx.eval(feats, pos, delta)
+         # Content-keyed ids for the pad rows: image k's tokens -> image_keys(full identity of image k), so the prefix
+         # cache (which matches token ids) tells images apart by their full content, size and preprocessing.
+         tokens = ids.copy()
+@@ -202,12 +217,39 @@
+         if len(grid_np) != len(images):
+             raise ValueError(f"processor returned {len(grid_np)} image grids for {len(images)} images")
+         start = 0
++        keys = []
+         for k, g in enumerate(grid_np):
+             n = int(np.prod(g)) // merge
+             if start + n > len(pads):
+                 raise ValueError("image pad tokens do not match the image grids")
+-            tokens[pads[start:start + n]] = image_keys(image_identity(images[k], g, self.prep_digest), n, self.vocab)
++            key = image_identity(images[k], g, self.prep_digest)
++            keys.append(key)
++            tokens[pads[start:start + n]] = image_keys(key, n, self.vocab)
+             start += n
+-        emb = np.array(feats.view(mx.uint16)).astype("<u2").tobytes()
++
++        encoded_count = 0
++        tower_ms = 0.0
++
++        def encode(pixels, selected_grid):
++            nonlocal encoded_count, tower_ms
++            encoded_count = len(selected_grid)
++            tower_started = time.perf_counter()
++            result = self._encode_images(pixels, selected_grid)
++            tower_ms = (time.perf_counter() - tower_started) * 1000
++            return result
++
++        def on_encoding(hits, count):
++            report("encoding", hits=hits, encoded=count)
++
++        hits_before = self.feature_cache.stats["hits"]
++        emb = self.feature_cache.encode(np.asarray(enc["pixel_values"]), grid_np, keys, merge, encode,
++                                        on_encoding=on_encoding)
++        report("finalizing", hits=self.feature_cache.stats["hits"] - hits_before, encoded=encoded_count)
++        pos, delta = qlang.LanguageModel.get_rope_index(self.rope, mx.array(ids[None]), grid, None, None)
++        mx.eval(pos, delta)
++        print(f"[vision-cache] images={len(images)} encoded={encoded_count} "
++              f"retained_mib={self.feature_cache.retained_bytes / (1 << 20):.1f} "
++              f"tower_ms={tower_ms:.1f} prepare_ms={(time.perf_counter() - started) * 1000:.1f}",
++              file=sys.stderr, flush=True)
+         mrope = np.array(pos)[:, 0, :].T.reshape(-1).astype(int).tolist()  # [L, 3] flattened
+         return tokens.tolist(), emb, mrope, int(np.array(delta).reshape(-1)[0])
