@@ -14,11 +14,14 @@ def main():
     source = Path(sys.argv[1]).resolve()
     sys.argv = sys.argv[1:]
     model = Path(sys.argv[sys.argv.index('--model') + 1]).name
+    port = int(sys.argv[sys.argv.index('--port') + 1]) if '--port' in sys.argv else 8300
     sys.argv += ['--name', model]
     spec = importlib.util.spec_from_file_location('inferd_upstream', source)
     server = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = server
     spec.loader.exec_module(server)
+    supports_images = any('vision_tower.' in key for index in Path(server.args.model).glob('*.index.json')
+                          for key in json.loads(index.read_bytes()).get('weight_map', {}))
     vision_cache_initial = None
     vision_activity = None
     if (source.parent / 'vision_feature_cache.py').is_file():
@@ -43,7 +46,8 @@ def main():
     def save_measurement(row):
         now = datetime.now().astimezone()
         directory = Path.home() / 'inference/logs'
-        filename = directory / f'prefill-{now:%Y-%m-%d}.jsonl'
+        suffix = '' if port == 8300 else f'-{port}'
+        filename = directory / f'prefill{suffix}-{now:%Y-%m-%d}.jsonl'
         try:
             with os.fdopen(os.open(filename, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600), 'a') as out:
                 out.write(json.dumps({'at': now.isoformat(), 'model': model, **row}) + '\n')
@@ -168,7 +172,7 @@ def main():
         if vision_cache is not None and vision_model is not None:
             vision_cache = vision_model.feature_cache.stats
         return {'online': server.engine.alive, 'active_http': active_http, 'draining': draining,
-                'vision_cache': vision_cache,
+                'vision_cache': vision_cache, 'supports_images': supports_images,
                 'vision_activity': vision_activity.snapshot() if vision_activity is not None else None,
                 'decode': window(output, now), 'history': list(history),
                 'decode_average': decode_average(now),

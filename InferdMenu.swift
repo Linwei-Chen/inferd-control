@@ -10,6 +10,7 @@ struct Settings: Codable, Sendable {
     var agents = 4
     var context = 32768
     var kv = 4
+    var kvPrecision = "8-bit"
     var snapshots = 8
     var step = 2048
     var qa8 = "auto"
@@ -26,13 +27,28 @@ struct Settings: Codable, Sendable {
     var visionCachePolicy = "lru"
 }
 
-struct Saved: Decodable { let settings: Settings; let applied: Settings? }
+struct InstanceProfile: Decodable, Identifiable {
+    let port: Int
+    let model: String
+    var appliedModel: String? = nil
+    var id: Int { port }
+    func displayName(online: Bool) -> String {
+        ((online ? appliedModel ?? model : model) as NSString).lastPathComponent
+    }
+}
+
+struct Saved: Decodable {
+    let settings: Settings
+    let applied: Settings?
+    let instances: [InstanceProfile]
+}
 struct Reply: Decodable { let message: String?; let error: String? }
 struct Models: Decodable { let data: [ModelCard] }
 struct Health: Decodable { let ok: Bool }
 struct ModelCard: Decodable {
     let id: String
     let root: String
+    let ownedBy: String?
     let maxModelLen: Int?
 }
 struct Live: Decodable {
@@ -209,24 +225,39 @@ struct SpeedReading {
 enum ControlConfirmation {
     case restart
     case stop
+    case remove
 }
 
 @MainActor final class Console: ObservableObject {
+    static let primaryPort = 8300
+    @Published private(set) var selectedPort = primaryPort
+    @Published private(set) var instances = [InstanceProfile(port: primaryPort, model: Settings().model)]
+    @Published private(set) var onlinePorts: Set<Int> = []
     @Published var settings = Settings()
     @Published var applied: Settings?
     @Published var model: ModelCard?
     @Published var live: Live?
     @Published var cache: Cache?
-    @Published var busy = false
+    @Published var busy = true
     @Published var message = ""
     @Published var isError = false
     @Published var tab = "监控"
     @Published var confirmation: ControlConfirmation?
+    @Published var addingInstance = false
+    @Published var newPort = ""
     @Published var appearance = MenuAppearance.load() {
         didSet { appearance.save() }
     }
     private var loop: Task<Void, Never>?
-    private let base = URL(string: "http://127.0.0.1:8300")!
+    private var selectionVersion = 0
+    private var drafts: [Int: Settings] = [:]
+    private let portPreference = "inferd.selectedPort"
+    var apiAddress: String { "http://127.0.0.1:\(selectedPort)/v1" }
+    var suggestedPort: Int {
+        (Self.primaryPort + 1...65535).first { candidate in !instances.contains { $0.port == candidate } } ?? 1024
+    }
+
+    private func base(_ port: Int) -> URL { URL(string: "http://127.0.0.1:\(port)")! }
     private let client: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 2
@@ -236,10 +267,22 @@ enum ControlConfirmation {
 
     init() {
         loop = Task { [weak self] in
-            await self?.loadSettings()
+            guard let self else { return }
+            do {
+                try await loadSettings(Self.primaryPort)
+                let last = UserDefaults.standard.integer(forKey: portPreference)
+                if last != Self.primaryPort && instances.contains(where: { $0.port == last }) {
+                    changePort(last)
+                    try await loadSettings(last)
+                }
+            } catch {
+                message = error.localizedDescription
+                isError = true
+            }
+            await refresh(full: true)
+            busy = false
             var count = 0
             while !Task.isCancelled {
-                guard let self else { break }
                 await self.refresh(full: count % 3 == 0)
                 count += 1
                 try? await Task.sleep(for: .seconds(1))
@@ -247,8 +290,8 @@ enum ControlConfirmation {
         }
     }
 
-    private func fetch<T: Decodable>(_ path: String, as: T.Type) async -> T? {
-        let url = base.appending(path: path)
+    private func fetch<T: Decodable>(_ path: String, port: Int, as: T.Type) async -> T? {
+        let url = base(port).appending(path: path)
         guard let (data, response) = try? await client.data(from: url),
               (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
         let decoder = JSONDecoder()
@@ -256,26 +299,51 @@ enum ControlConfirmation {
         return try? decoder.decode(T.self, from: data)
     }
 
-    func refresh(full: Bool) async {
-        async let current = fetch("/_inferd_panel/live", as: Live.self)
-        if full {
-            async let models = fetch("/v1/models", as: Models.self)
-            async let health = fetch("/health", as: Health.self)
-            async let cacheState = fetch("/v1/cache", as: Cache.self)
-            model = await health?.ok == true ? (await models)?.data.first : nil
-            cache = await cacheState
+    private func otherOnlinePorts(_ ports: [Int]) async -> Set<Int> {
+        await withTaskGroup(of: Int?.self) { group in
+            for port in ports {
+                group.addTask { [self] in
+                    async let health = fetch("/health", port: port, as: Health.self)
+                    async let models = fetch("/v1/models", port: port, as: Models.self)
+                    let (result, cards) = await (health, models)
+                    return result?.ok == true && cards?.data.first?.ownedBy == "inferd" ? port : nil
+                }
+            }
+            var online: Set<Int> = []
+            for await port in group {
+                if let port { online.insert(port) }
+            }
+            return online
         }
-        live = await current
     }
 
-    private func helper(_ action: String, input: Settings? = nil) async throws -> Data {
-        let base = FileManager.default.homeDirectoryForCurrentUser
+    func refresh(full: Bool) async {
+        let port = selectedPort
+        let version = selectionVersion
+        async let current = fetch("/_inferd_panel/live", port: port, as: Live.self)
+        if full {
+            async let models = fetch("/v1/models", port: port, as: Models.self)
+            async let health = fetch("/health", port: port, as: Health.self)
+            async let cacheState = fetch("/v1/cache", port: port, as: Cache.self)
+            async let others = otherOnlinePorts(instances.map(\.port).filter { $0 != port })
+            let (modelList, isHealthy, localCache, siblingPorts) = await (models, health, cacheState, others)
+            guard version == selectionVersion else { return }
+            model = isHealthy?.ok == true ? modelList?.data.first(where: { $0.ownedBy == "inferd" }) : nil
+            cache = model == nil ? nil : localCache
+            onlinePorts = model == nil ? siblingPorts : siblingPorts.union([port])
+        }
+        let value = await current
+        if version == selectionVersion { live = value }
+    }
+
+    private func helper(_ action: String, port: Int, input: Settings? = nil) async throws -> Data {
+        let bin = FileManager.default.homeDirectoryForCurrentUser
             .appending(path: "Library/Application Support/InferdMenu/bin")
         let request = try input.map { try JSONEncoder().encode($0) }
         return try await Task.detached {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-            process.arguments = [base.appending(path: "manage.py").path, action]
+            process.arguments = [bin.appending(path: "manage.py").path, action, String(port)]
             let result = Pipe()
             process.standardOutput = result
             process.standardError = result
@@ -290,36 +358,83 @@ enum ControlConfirmation {
         }.value
     }
 
-    private func loadSettings() async {
-        if let data = try? await helper("state"), let saved = try? JSONDecoder().decode(Saved.self, from: data) {
-            settings = saved.settings
-            applied = saved.applied
-        }
+    private func loadSettings(_ port: Int) async throws {
+        let data = try await helper("state", port: port)
+        let saved = try JSONDecoder().decode(Saved.self, from: data)
+        instances = saved.instances
+        settings = drafts[port] ?? saved.settings
+        applied = saved.applied
     }
 
-    func command(_ action: String) {
-        guard !busy else { return }
-        let applying = action == "apply" || action == "force-apply"
+    private func changePort(_ port: Int) {
+        selectionVersion += 1
+        selectedPort = port
+        UserDefaults.standard.set(port, forKey: portPreference)
+        model = nil
+        live = nil
+        cache = nil
+        applied = nil
+    }
+
+    func selectPort(_ port: Int) {
+        guard !busy, port != selectedPort else { return }
+        let previousPort = selectedPort
+        drafts[previousPort] = settings
         busy = true
         isError = false
-        if action == "force-apply" {
-            message = "正在中断旧请求并重新加载模型…"
-        } else {
-            message = applying ? "正在按新设置启动 inferd…" : "正在处理…"
-        }
-        let input = applying || action == "preview" ? settings : nil
+        message = ""
+        changePort(port)
         Task {
             defer { busy = false }
             do {
-                let data = try await helper(action, input: input)
-                if let result = try? JSONDecoder().decode(Reply.self, from: data) {
-                    message = result.error ?? result.message ?? "已完成"
-                    isError = result.error != nil
-                } else {
-                    message = String(data: data, encoding: .utf8) ?? "无法读取操作结果"
-                    isError = true
+                try await loadSettings(port)
+                await refresh(full: true)
+            } catch {
+                changePort(previousPort)
+                try? await loadSettings(previousPort)
+                await refresh(full: true)
+                message = error.localizedDescription
+                isError = true
+            }
+        }
+    }
+
+    func command(_ action: String, at portOverride: Int? = nil) {
+        guard !busy else { return }
+        let port = portOverride ?? selectedPort
+        let applying = action == "apply" || action == "force-apply"
+        let uploadsSettings = applying || action == "preview" || action == "save"
+        let input = uploadsSettings ? settings : nil
+        busy = true
+        isError = false
+        if action == "force-apply" {
+            message = "正在重启端口 \(port) 并中断该实例的请求…"
+        } else if action == "force-stop" {
+            message = "正在强制卸载端口 \(port)…"
+        } else {
+            message = applying ? "正在加载端口 \(port) 的模型…" : "正在处理端口 \(port)…"
+        }
+        Task {
+            defer { busy = false }
+            do {
+                let data = try await helper(action, port: port, input: input)
+                let result = try JSONDecoder().decode(Reply.self, from: data)
+                message = result.error ?? result.message ?? "已完成"
+                isError = result.error != nil
+                guard !isError else { return }
+                if action == "add" {
+                    drafts[selectedPort] = settings
+                    changePort(port)
+                    try await loadSettings(port)
+                    tab = "模型与设置"
+                } else if action == "remove" {
+                    drafts.removeValue(forKey: port)
+                    changePort(Self.primaryPort)
+                    try await loadSettings(Self.primaryPort)
+                } else if applying || action == "save" {
+                    drafts.removeValue(forKey: port)
+                    try await loadSettings(port)
                 }
-                if applying && !isError { await loadSettings() }
                 await refresh(full: true)
             } catch {
                 message = error.localizedDescription
@@ -343,7 +458,16 @@ enum ControlConfirmation {
         NSWorkspace.shared.open(home.appending(path: destination))
     }
 
-    func open(_ path: String) { NSWorkspace.shared.open(base.appending(path: path)) }
+    func open(_ path: String) { NSWorkspace.shared.open(base(selectedPort).appending(path: path)) }
+
+    func showLogs() {
+        let folder = FileManager.default.homeDirectoryForCurrentUser.appending(path: "inference/logs")
+        let files = ["inferd-\(selectedPort).log", "serve-\(selectedPort).log"]
+            .map { folder.appending(path: $0) }
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
+        if files.isEmpty { NSWorkspace.shared.open(folder) }
+        else { NSWorkspace.shared.activateFileViewerSelecting(files) }
+    }
 }
 
 struct Panel: View {
@@ -357,6 +481,7 @@ struct Panel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
+            instancePicker
             Picker("视图", selection: $console.tab) { ForEach(tabs, id: \.self) { Text($0) } }
                 .labelsHidden().pickerStyle(.segmented)
                 .disabled(console.confirmation != nil)
@@ -369,7 +494,7 @@ struct Panel: View {
                     default: monitor
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
-            }.defaultScrollAnchor(.top).disabled(console.confirmation != nil)
+            }.defaultScrollAnchor(.top).disabled(console.confirmation != nil || console.busy)
             if let confirmation = console.confirmation {
                 confirmationView(confirmation)
             }
@@ -382,7 +507,7 @@ struct Panel: View {
             HStack {
                 Button("复制 API 地址") {
                     NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString("http://127.0.0.1:8300/v1", forType: .string)
+                    NSPasteboard.general.setString(console.apiAddress, forType: .string)
                 }
                 Button("同步 Zcode") { console.command("sync") }
                     .disabled(console.busy || console.model == nil)
@@ -394,22 +519,70 @@ struct Panel: View {
         .padding(16).frame(width: 480, height: 600)
     }
 
+    private var instancePicker: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Picker("实例", selection: Binding(get: { console.selectedPort }, set: console.selectPort)) {
+                    ForEach(console.instances) { instance in
+                        let online = console.onlinePorts.contains(instance.port)
+                        Text("\(instance.port) · \(instance.displayName(online: online))\(online ? " · 运行中" : "")")
+                            .tag(instance.port)
+                    }
+                }
+                Button {
+                    console.newPort = String(console.suggestedPort)
+                    console.addingInstance.toggle()
+                } label: {
+                    Image(systemName: "plus").accessibilityLabel("添加实例")
+                }.help("添加一个使用独立端口的模型服务")
+            }
+            if console.addingInstance {
+                HStack(spacing: 8) {
+                    Text("本机端口")
+                    TextField("8301", text: $console.newPort).textFieldStyle(.roundedBorder)
+                        .frame(width: 90)
+                    Button("添加") {
+                        guard let port = Int(console.newPort) else { return }
+                        console.addingInstance = false
+                        console.command("add", at: port)
+                    }.keyboardShortcut(.defaultAction)
+                        .disabled(Int(console.newPort).map { !(1024...65535).contains($0) } ?? true)
+                    Button("取消") { console.addingInstance = false }
+                }.padding(.horizontal, 5)
+            }
+        }.controlSize(.small).disabled(console.busy || console.confirmation != nil)
+    }
+
     private func confirmationView(_ confirmation: ControlConfirmation) -> some View {
-        let stopping = confirmation == .stop
-        return box(stopping ? "停止 inferd 并卸载模型？" : "应用设置并重新加载模型？") {
-            Text(stopping
-                 ? "检查空闲后才会卸载。卸载会清除内存会话缓存。"
-                 : "重启会清除内存会话缓存。强制重启还会中断正在运行和排队的请求。")
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        let port = console.selectedPort
+        let title: String
+        let detail: String
+        switch confirmation {
+        case .stop:
+            title = "停止端口 \(port) 并卸载模型？"
+            detail = "卸载会清空该实例的内存缓存。强制卸载还会中断正在运行和排队的请求。"
+        case .restart:
+            title = "应用设置并重启端口 \(port)？"
+            detail = "该实例的内存会话缓存将清空。强制重启还会中断该实例正在运行和排队的请求。"
+        case .remove:
+            title = "移除端口 \(port) 的设置？"
+            detail = "该端口的模型设置会删除。Zcode 供应商和磁盘缓存会保留。"
+        }
+        return box(title) {
+            Text(detail).font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             HStack {
-                Button("取消") { console.confirmation = nil }
-                    .keyboardShortcut(.cancelAction)
+                Button("取消") { console.confirmation = nil }.keyboardShortcut(.cancelAction)
                 Spacer()
-                if stopping {
-                    Button("停止并卸载", role: .destructive) { confirm("stop") }
-                } else {
+                switch confirmation {
+                case .stop:
+                    Button("空闲卸载") { confirm("stop") }
+                    Button("强制卸载", role: .destructive) { confirm("force-stop") }
+                case .restart:
                     Button("空闲时重启") { confirm("apply") }
                     Button("强制重启", role: .destructive) { confirm("force-apply") }
+                case .remove:
+                    Button("移除设置", role: .destructive) { confirm("remove") }
                 }
             }
         }
@@ -622,6 +795,16 @@ struct Panel: View {
                 integer("每路上下文上限", $console.settings.context)
                 integer("同时处理的请求", $console.settings.agents)
                 integer("KV 缓存池（GiB）", $console.settings.kv)
+                Picker("KV 缓存精度", selection: $console.settings.kvPrecision) {
+                    Text("8-bit（默认）").tag("8-bit")
+                    Text("BF16（16-bit）").tag("bf16")
+                }
+                Text("同样的缓存池，8-bit 能保留更多上下文。应用并重启所选实例后生效。")
+                    .font(.caption).foregroundStyle(.secondary)
+                if console.instances.count > 1 {
+                    Text("各实例有独立缓存池，同时运行时共享同一台 Mac 的内存和 GPU。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 integer("基础调度步长（token）", $console.settings.step)
                 if flashNext {
                     Text("Flash-Next 的读入预算默认是每步合计 8,192 token。基础步长从 4,096 调到 8,192 时，该读入预算相同。")
@@ -651,6 +834,10 @@ struct Panel: View {
                     }
                     pathField("SSD 缓存目录，留空即关", $console.settings.spillPath)
                     if !console.settings.spillPath.isEmpty {
+                        if console.selectedPort != Console.primaryPort {
+                            Text("本实例把缓存保存到该目录下的 inferd-\(console.selectedPort)。")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                         integer("SSD 上限（GiB）", $console.settings.spillGiB)
                         Toggle("保留跨重启恢复", isOn: $console.settings.persist)
                     }
@@ -671,8 +858,12 @@ struct Panel: View {
             }
             HStack {
                 Button("预览") { console.command("preview") }
+                Button("保存设置") { console.command("save") }
                 Spacer()
-                Button("卸载") { console.confirmation = .stop }.disabled(console.model == nil)
+                if console.selectedPort != Console.primaryPort && console.model == nil {
+                    Button("移除设置", role: .destructive) { console.confirmation = .remove }
+                }
+                Button("卸载") { console.confirmation = .stop }
                 Button(console.model == nil ? "加载并启动" : "应用并重启") {
                     if console.model != nil { console.confirmation = .restart } else { console.command("apply") }
                 }.buttonStyle(.borderedProminent)
@@ -711,13 +902,14 @@ struct Panel: View {
                 }
             }
             box("当前服务") {
-                LabeledContent("API", value: "127.0.0.1:8300/v1").textSelection(.enabled)
+                LabeledContent("API", value: console.apiAddress).textSelection(.enabled)
                 if let applied = console.applied, console.model != nil {
                     LabeledContent("应用设置", value: "\(applied.agents) 路 · \(applied.kv) GiB KV · 步长 \(applied.step)")
+                    LabeledContent("已应用 KV 精度", value: applied.kvPrecision == "bf16" ? "BF16" : "8-bit")
                     LabeledContent("SSD 前缀缓存", value: applied.spillPath.isEmpty ? "关闭" : applied.spillPath)
                 }
                 HStack {
-                    Button("引擎与服务日志") { console.reveal("inference/logs") }
+                    Button("引擎与服务日志") { console.showLogs() }
                     Button("模型文件夹") { console.reveal("models") }
                 }
                 HStack {
@@ -844,6 +1036,7 @@ final class StatusDisplay: NSHostingView<StatusReadout> {
 
     func popoverWillClose(_ notification: Notification) {
         console.confirmation = nil
+        console.addingInstance = false
     }
 
     func popoverDidClose(_ notification: Notification) {

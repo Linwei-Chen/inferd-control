@@ -8,11 +8,13 @@ import os
 from pathlib import Path
 import re
 import shlex
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 
@@ -24,11 +26,11 @@ RUNNER = HOME / '.local/opt/inferd-0.4.5/run.sh'
 PREFILL_RUNNER = HOME / '.local/opt/inferd-0.4.5-panel/run.sh'
 LAUNCHER = RUNNER
 PROVIDER = HOME / '.zcode/v2/provider_config.json'
-BASE = 'http://127.0.0.1:8300'
+PRIMARY = 8300
 FLASH = 'Qwen3.8-Flash-Next-oQ4e-mtp'
 DEFAULT = {'model': '27b', 'draftMode': 'auto', 'draftPath': '', 'mtpDrafts': None, 'agents': 4,
            'context': 32768, 'kv': 4, 'snapshots': 8, 'step': 2048,
-           'qa8': 'auto', 'pf8': 'auto', 'spillPath': '', 'spillGiB': 64,
+           'kvPrecision': '8-bit', 'qa8': 'auto', 'pf8': 'auto', 'spillPath': '', 'spillGiB': 64,
            'persist': True, 'temperature': '', 'topP': '', 'topK': '', 'thinking': 'auto',
            'imageMaxCount': 16, 'visionCacheMiB': 256, 'visionCachePolicy': 'lru'}
 
@@ -55,17 +57,66 @@ def load(path, default):
     return json.loads(path.read_text()) if path.exists() else default
 
 
-def http(path, post=False, timeout=4):
-    request = Request(BASE + path, data=b'' if post else None)
+def base_url(port):
+    return f'http://127.0.0.1:{port}'
+
+
+def read_port(value):
+    value = str(value)
+    if not re.fullmatch(r'[0-9]{1,5}', value) or not 1024 <= int(value) <= 65535:
+        raise ValueError('端口须为 1024–65535 的整数')
+    return int(value)
+
+
+def profile_path(port):
+    return STATE / 'instances' / f'{port}.json'
+
+
+def profile_ports():
+    ports = {PRIMARY}
+    for path in (STATE / 'instances').glob('*.json'):
+        if re.fullmatch(r'[1-9][0-9]{3,4}', path.stem) and 1024 <= int(path.stem) <= 65535:
+            ports.add(int(path.stem))
+    return sorted(ports)
+
+
+def profile_state(port):
+    if port == PRIMARY:
+        saved, applied = load(SETTINGS, {}), load(APPLIED, None)
+    else:
+        profile = load(profile_path(port), None)
+        if profile is None:
+            raise ValueError(f'实例 {port} 不存在')
+        saved, applied = profile['settings'], profile.get('applied')
+    return {'settings': DEFAULT | saved, 'applied': None if applied is None else DEFAULT | applied}
+
+
+def save_profile(port, settings, applied, *, started=False):
+    if port == PRIMARY:
+        if started:
+            atomic_json(APPLIED, applied)
+        atomic_json(SETTINGS, settings)
+    else:
+        atomic_json(profile_path(port), {'settings': settings, 'applied': applied})
+
+
+def http(path, post=False, timeout=4, *, port=PRIMARY):
+    request = Request(base_url(port) + path, data=b'' if post else None)
     with urlopen(request, timeout=timeout) as reply:
         return json.load(reply)
 
 
-def probe(path):
+def probe(path, *, port=PRIMARY):
     try:
-        return http(path, timeout=2)
+        return http(path, timeout=2, port=port)
     except (OSError, ValueError):
         return None
+
+
+def listening(port):
+    with socket.socket() as connection:
+        connection.settimeout(0.2)
+        return connection.connect_ex(('127.0.0.1', port)) == 0
 
 
 def run(argv, extra=None, timeout=530):
@@ -92,6 +143,8 @@ def validate(user):
         raise ValueError('单次请求图片上限须为正整数')
     if type(values['visionCacheMiB']) is not int or not 0 <= values['visionCacheMiB'] <= 4096:
         raise ValueError('视觉缓存上限须为 0–4096 MiB')
+    if values['kvPrecision'] not in ('8-bit', 'bf16'):
+        raise ValueError('KV 缓存精度须为 8-bit 或 BF16')
     if values['visionCachePolicy'] not in ('lru', 'fifo'):
         raise ValueError('请选择视觉缓存的淘汰策略')
     for key, limits in {'agents': (1, 64), 'context': (4096, 262144), 'kv': (1, 96),
@@ -150,7 +203,16 @@ def validate_flash_experts(model_path, config):
             raise ValueError(f'这份模型的专家量化组为 {group}。inferd 0.4.5 要求它是 64 的倍数。')
 
 
-def startup(values, original=False):
+def spill_directory(values, port):
+    if not values['spillPath']:
+        return None
+    directory = Path(values['spillPath']).expanduser().resolve()
+    if not directory.is_dir() or not os.access(directory, os.W_OK):
+        raise ValueError('请选择已挂载且可写的 SSD 目录')
+    return directory if port == PRIMARY else (directory / f'inferd-{port}').resolve()
+
+
+def startup(values, original=False, *, port=PRIMARY):
     if not RUNNER.is_file():
         raise ValueError('请先按 README 安装 inferd 0.4.5')
     model = values['model']
@@ -159,7 +221,7 @@ def startup(values, original=False):
         if not (Path(model) / 'config.json').is_file():
             raise ValueError('模型目录缺少 config.json')
     draft = values['draftMode']
-    options = [LAUNCHER, 'start', '--model', model, '--spill', 'off', '--dry-run']
+    options = [LAUNCHER, 'start', '--model', model, '--port', port, '--spill', 'off', '--dry-run']
     if draft == 'off' or draft == 'mtp':
         options += ['--draft', 'none']
     if draft == 'dflash':
@@ -179,8 +241,14 @@ def startup(values, original=False):
     is_flash = (model_path.name == FLASH or str(language.get('model_type', '')).startswith('qwen4_exp'))
     if is_flash:
         validate_flash_experts(model_path, model_config)
-    if draft == 'mtp' and not (language.get('mtp') or language.get('mtp_num_hidden_layers') or is_flash):
-        raise ValueError('这份权重没有可识别的 MTP 配置')
+    if draft == 'mtp':
+        if not str(language.get('model_type', '')).startswith('qwen4_exp'):
+            if not original:
+                raise ValueError('inferd 0.4.5 对这类模型不加载内置 MTP。Qwen 27B 可选外置 DFlash2 或关闭投机。')
+            # 较早的控制台可保存这个无效选项。恢复时按实际旧路径关闭投机。
+            draft = 'off'
+        elif not language.get('mtp_num_hidden_layers'):
+            raise ValueError('这份权重没有可识别的 MTP 头')
     if draft == 'dflash' and is_flash:
         raise ValueError('已安装的 inferd 0.4.5 的 Flash-Next 路径使用 MTP')
     if is_flash and values['spillPath']:
@@ -188,16 +256,15 @@ def startup(values, original=False):
     max_context = language.get('max_position_embeddings')
     if isinstance(max_context, int) and values['context'] > max_context:
         raise ValueError(f'所选权重的上下文上限为 {max_context:,} tokens')
-    spill = ''
-    if values['spillPath']:
-        p = Path(values['spillPath']).expanduser().resolve()
-        if not p.is_dir() or not os.access(p, os.W_OK):
-            raise ValueError('请选择已挂载且可写的 SSD 目录')
-        spill = str(p)
+    spill = spill_directory(values, port)
+    is_gemma = any(str(config.get('model_type', '')).startswith('gemma4')
+                   for config in (model_config, language))
+    kv8 = values['kvPrecision'] == '8-bit' and not is_gemma
     env = {'PY': str(ROOT / 'python-launcher.sh'), 'MODEL': str(model_path),
-           'MTP': '1' if draft == 'mtp' or (draft == 'auto' and is_flash) else env_fields.get('MTP', '0'),
-           'DRAFT': env_fields.get('DRAFT', ''), 'SPILL_DIR': spill,
+           'MTP': '1' if draft == 'mtp' or (draft == 'auto' and is_flash) else '0',
+           'DRAFT': env_fields.get('DRAFT', ''), 'SPILL_DIR': str(spill) if spill else '',
            'SPILL_GIB': str(values['spillGiB']), 'SPILL_PERSIST': str(int(values['persist'])),
+           'KV8': str(int(kv8)), 'KV4': '0',
            'INFERD_STRICT_MODEL': '1', 'INFERD_PANEL_DEFAULTS': json.dumps(request_defaults(values)),
            'VISION': '1', 'INFERD_IMAGE_MAX_COUNT': str(values['imageMaxCount']),
            'INFERD_VISION_FEATURE_CACHE_MIB': str(values['visionCacheMiB']),
@@ -209,94 +276,187 @@ def startup(values, original=False):
         env['MTP_K'] = str(values['mtpDrafts'])
     native_prefill = not original and PREFILL_RUNNER.is_file()
     env['INFERD_PANEL_PREFILL'] = str(int(native_prefill))
-    command = [PREFILL_RUNNER if native_prefill else RUNNER, 8300, values['agents'], values['step'], values['kv'],
+    command = [PREFILL_RUNNER if native_prefill else RUNNER, port, values['agents'], values['step'], values['kv'],
                values['snapshots'], values['context']]
     return command, env, model_path
 
 
-def quiet():
-    if not probe('/health'):
-        status = run([LAUNCHER, 'status'], timeout=6)
-        if status.returncode == 0:
-            raise Busy('inferd 的进程还在，但 API 未就绪。请稍等。')
-        return
+def running(port):
+    return run([LAUNCHER, 'status', port], timeout=6).returncode == 0
+
+
+def stale_frontend(port, *, force=False):
+    """确认监听者是启动器登记的前端，且该端口的原生引擎已退出。"""
+    result = run([LAUNCHER, 'status', port], timeout=6)
+    if (result.returncode != 3 or not re.search(r'^front end [1-9][0-9]*(?:\s|$)', result.stdout, re.M)
+            or not re.search(r'^inferd    not running$', result.stdout, re.M)
+            or re.search(r'^other\s', result.stdout, re.M)):
+        return False
+    panel = probe('/_inferd_panel/live', port=port)
+    if panel and panel.get('online'):
+        return False
+    if panel and not force and (panel.get('active_http') or panel.get('requests')):
+        raise Busy(f'端口 {port} 的前端还有请求，请等请求退出再恢复')
+    return True
+
+
+def quiet(port):
+    if not probe('/health', port=port):
+        raise Busy(f'端口 {port} 的进程仍在启动或尚未就绪')
     try:
-        http('/_inferd_panel/drain', post=True)
+        http('/_inferd_panel/drain', post=True, port=port)
         return
     except HTTPError as error:
         if error.code == 409:
-            raise Busy('仍有 Agent 请求，等待空闲再切换') from None
+            raise Busy(f'端口 {port} 仍有 Agent 请求，请等空闲') from None
         if error.code != 404:
             raise
-    # 还未启用监控的原版实例。连续观察短暂空闲，再交给原版启动器停止。
+    # 旧版前端没有排空接口时，连续观察该端口的活动请求。
     for _ in range(3):
-        cache = probe('/v1/cache')
+        cache = probe('/v1/cache', port=port)
         if cache is None or cache.get('running') or cache.get('waiting'):
-            raise Busy('仍有 Agent 请求，等待空闲再切换')
+            raise Busy(f'端口 {port} 仍有 Agent 请求，请等空闲')
         time.sleep(1)
 
 
-def sync_zcode():
-    cards = http('/v1/models')['data']
+def sync_zcode(port=PRIMARY):
+    if not running(port):
+        raise ValueError(f'端口 {port} 的 inferd 未运行')
+    cards = http('/v1/models', port=port)['data']
     if not cards:
-        raise RuntimeError('inferd 没有报告已加载的模型')
+        raise ValueError('inferd 没有报告已加载的模型')
+    official_id = cards[0]['id']
     if not PROVIDER.exists():
-        raise RuntimeError('找不到 Zcode 供应商配置')
+        raise ValueError('请先在 Zcode 创建 inferd-local 供应商并配置一个模型作为模板')
     old = PROVIDER.read_bytes()
     document = json.loads(old)
     cfg = document['config']
+    providers = cfg['providerConfigRules']['providerRules']
     rows = cfg['modelConfigRules']['providerModelRules']
-    provider = next(p for p in cfg['providerConfigRules']['providerRules'] if p['providerId'] == 'inferd-local')
-    baseline = next(p for p in rows if p['providerId'] == 'inferd-local')
+    template = next((p for p in providers if p['providerId'] == 'inferd-local'), None)
+    baseline = next((p for p in rows if p['providerId'] == 'inferd-local'), None)
+    if template is None or baseline is None:
+        raise ValueError('请先在 Zcode 配置 inferd-local 供应商及一个模型作为模板')
+
+    name = 'inferd-local' if port == PRIMARY else f'inferd-local-{port}'
+    provider = next((p for p in providers if p['providerId'] == name), None)
+    if provider is None:
+        provider = copy.deepcopy(template)
+        provider['providerId'] = name
+        provider['providerName'] = f'inferd 本机 · {port}'
+        provider['enabled'] = True
+        provider['config']['api']['baseUrl'] = f'{base_url(port)}/v1'
+        provider['config']['access'] = {'type': 'api-key', 'apiKey': 'unused'}
+        provider['config']['personalModelIds'] = []
+        providers.append(provider)
+    endpoint = urlsplit(provider['config']['api']['baseUrl'])
+    if (endpoint.scheme != 'http' or endpoint.hostname not in ('localhost', '127.0.0.1')
+            or endpoint.port != port or endpoint.path.rstrip('/') != '/v1'
+            or endpoint.username or endpoint.query or endpoint.fragment):
+        raise ValueError(f'Zcode 供应商 {name} 的地址与本机端口 {port} 不符')
+
     ids = provider['config']['personalModelIds']
-    official_id = cards[0]['id']
+    listed = list(dict.fromkeys(card['id'] for card in cards))
+    if port != PRIMARY:
+        # 旧会话仍可引用原规则，选择器只列出该端口当前能提供的模型。
+        ids[:] = listed
+    else:
+        ids[:] = listed + [model_id for model_id in ids if model_id not in listed]
+    supports_images = (probe('/_inferd_panel/live', port=port) or {}).get('supports_images')
     for card in cards:
-        name, context = card['id'], card['max_model_len']
-        existing = next((p for p in rows if p['providerId'] == 'inferd-local' and p['modelId'] == name), None)
+        model_id, context = card['id'], card['max_model_len']
+        existing = next((p for p in rows if p['providerId'] == name and p['modelId'] == model_id), None)
         if existing is None:
             existing = copy.deepcopy(baseline)
-            existing['modelId'] = name
+            existing['modelId'] = model_id
+            existing['providerId'] = name
             rows.append(existing)
-        existing['config']['properties']['contextWindow'] = context
+        properties = existing['config']['properties']
+        properties['contextWindow'] = context
+        if isinstance(supports_images, bool):
+            properties.setdefault('inputFormat', {})['supportsImage'] = supports_images
         existing['config']['optionSpecs']['maxOutputTokens']['max'] = min(32768, context // 2)
-        if name not in ids:
-            ids.append(name)
-    if official_id in ids:
-        ids.remove(official_id)
-        ids.insert(0, official_id)
+
+    message = f'Zcode 已同步 {official_id} · {port} · {cards[0]["max_model_len"]:,} token'
     if document == json.loads(old):
-        return f'Zcode 已同步 {official_id} · {cards[0]["max_model_len"]:,}'
+        return message
     if PROVIDER.read_bytes() != old:
         raise Busy('Zcode 正在保存设置，请再点一次同步')
     stamp = datetime.now().strftime('%Y%m%d-%H%M%S-%f')
     backup = PROVIDER.with_name(PROVIDER.name + '.bak-inferd-panel-' + stamp)
     with open(backup, 'xb', opener=lambda path, flags: os.open(path, flags, 0o600)) as f:
         f.write(old)
+    if PROVIDER.read_bytes() != old:
+        raise Busy('Zcode 正在保存设置，请再点一次同步')
     atomic_json(PROVIDER, document, PROVIDER.stat().st_mode & 0o777)
-    return f'Zcode 已同步 {official_id} · {cards[0]["max_model_len"]:,}'
+    return message
 
 
-def state():
-    applied = load(APPLIED, None)
-    return {'settings': DEFAULT | load(SETTINGS, {}),
-            'applied': None if applied is None else DEFAULT | applied}
+def state(port):
+    instances = []
+    for number in profile_ports():
+        entry = profile_state(number)
+        instances.append({'port': number, 'model': entry['settings']['model'],
+                          'appliedModel': entry['applied']['model'] if entry['applied'] else None})
+    return {**profile_state(port), 'instances': instances}
 
 
-def start(values, *, force=False):
-    command, env, target = startup(values)
-    previous = load(APPLIED, None)
-    online = probe('/health') is not None or (force and run([LAUNCHER, 'status'], timeout=6).returncode == 0)
+def model_weights_size(target, draft):
+    paths = [target, Path(draft)] if draft else [target]
+    return sum(shard.stat().st_size for path in paths for shard in path.glob('*.safetensors'))
+
+
+def start_memory_check(target, env, values, port, previous=None):
+    if not any(running(other) for other in profile_ports() if other != port):
+        return
+    weights = model_weights_size(target, env['DRAFT'])
+    if not weights:
+        return
+    estimate = weights + (values['kv'] << 30) + (values['visionCacheMiB'] << 20)
+    if previous:
+        try:
+            _, current_env, current_path = startup(previous, port=port)
+            estimate -= model_weights_size(current_path, current_env['DRAFT']) + (previous['kv'] << 30)
+        except (OSError, ValueError, RuntimeError, StopIteration, subprocess.SubprocessError):
+            pass
+    try:
+        memory = run(['/usr/sbin/sysctl', '-n', 'hw.memsize'], timeout=3)
+        pressure = run(['/usr/bin/memory_pressure', '-Q'], timeout=3)
+        percent = re.search(r'System-wide memory free percentage:\s*(\d+)%', pressure.stdout)
+        available = int(memory.stdout.strip()) * int(percent[1]) // 100 if percent else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return
+    if available is not None and estimate > available:
+        raise ValueError(f'另一个实例已在运行。预计还需要约 {estimate / 2**30:.1f} GiB 权重与缓存内存，'
+                         f'系统当前估算可用 {available / 2**30:.1f} GiB。请缩小 KV 池或释放内存。')
+
+
+def start(values, *, port=PRIMARY, force=False):
+    command, env, target = startup(values, port=port)
+    previous = profile_state(port)['applied']
+    online = running(port)
+    if not online and listening(port) and not stale_frontend(port, force=force):
+        raise ValueError(f'端口 {port} 已被其他进程占用')
+    start_memory_check(target, env, values, port, previous if online else None)
+    if env['SPILL_DIR']:
+        spill = Path(env['SPILL_DIR'])
+        for other in profile_ports():
+            if other == port:
+                continue
+            sibling = profile_state(other)['applied']
+            if sibling and sibling['spillPath'] and running(other) and spill == spill_directory(sibling, other):
+                raise ValueError(f'该 SSD 缓存目录已被端口 {other} 使用')
+        spill.mkdir(exist_ok=True)
     if force:
-        # 启动器本身也会等待旧进程退出，强制模式只给旧进程短暂清理时间。
         env['STOP_WAIT'] = '1'
-    else:
-        quiet()
+    elif online:
+        quiet(port)
     try:
         required(run(command, env))
-        card = http('/v1/models')['data'][0]
+        card = http('/v1/models', port=port)['data'][0]
         if card.get('max_model_len') != values['context'] or card.get('root') != target.name:
             raise RuntimeError('inferd 启动后报告的模型或上下文与配置不符')
-        monitor = http('/_inferd_panel/live')
+        monitor = http('/_inferd_panel/live', port=port)
         if not monitor['online'] or (env['INFERD_PANEL_PREFILL'] == '1' and not monitor.get('native_prefill')):
             raise RuntimeError('实时监控未连接到引擎')
         if (command[0].parent / 'frontend' / 'vision_feature_cache.py').is_file():
@@ -304,25 +464,29 @@ def start(values, *, force=False):
             if (vision.get('capacity_bytes') != values['visionCacheMiB'] << 20
                     or vision.get('policy') != values['visionCachePolicy']):
                 raise RuntimeError('inferd 未应用预期的视觉缓存设置')
+        effective_precision = '8-bit' if env['KV8'] == '1' else 'bf16'
+        save_profile(port, values, values | {'kvPrecision': effective_precision}, started=True)
     except Exception as error:
-        if online and previous:
-            try:
-                restore, restore_env, _ = startup(DEFAULT | previous, original=True)
+        try:
+            if online and previous:
+                restore, restore_env, _ = startup(previous, original=True, port=port)
                 required(run(restore, restore_env))
-            except Exception as failure:
-                raise RuntimeError(f'{error}\n恢复上一次服务也失败：{failure}') from error
+            else:
+                required(run([LAUNCHER, 'stop', port]))
+        except Exception as failure:
+            raise RuntimeError(f'{error}\n端口 {port} 的恢复操作也失败：{failure}') from error
         raise
-    atomic_json(APPLIED, values)
-    atomic_json(SETTINGS, values)
-    return f'inferd 已启动 · {target.name} · {values["context"]:,} token'
+    return f'inferd 已启动 · {target.name} · {base_url(port)}/v1'
 
 
-def main(action):
+def main(action, port=PRIMARY):
     STATE.mkdir(parents=True, mode=0o700, exist_ok=True)
     if action == 'state':
-        return state()
+        return state(port)
     if action == 'preview':
-        command, env, target = startup(validate(json.load(sys.stdin)))
+        profile_state(port)
+        values = validate(json.load(sys.stdin))
+        command, env, target = startup(values, port=port)
         draft = env['DRAFT'] or '直接解码'
         if env['MTP'] == '1':
             count = env.get('MTP_K') or os.environ.get('MTP_K') or '3'
@@ -333,28 +497,59 @@ def main(action):
             vision = f'{mib} MiB · {policy}' if mib else '关闭'
         else:
             vision = '当前运行器未安装视觉缓存'
-        return {'message': f'{target.name}\n{draft}\n'
-                           f'{command[2]} 路 · {int(command[-1]):,} token · KV {command[4]} GiB\n'
+        precision = '8-bit' if env['KV8'] == '1' else 'BF16'
+        if precision == 'BF16' and values['kvPrecision'] == '8-bit':
+            precision += '（模型要求）'
+        return {'message': f'{target.name} · {base_url(port)}/v1\n{draft}\n'
+                           f'{command[2]} 路 · {int(command[-1]):,} token · KV {command[4]} GiB · {precision}\n'
                            f'单次请求最多 {env["INFERD_IMAGE_MAX_COUNT"]} 张图\n视觉缓存：{vision}'}
-    values = validate(json.load(sys.stdin)) if action in {'apply', 'wait-and-apply', 'force-apply'} else None
+    values = validate(json.load(sys.stdin)) if action in {'save', 'apply', 'wait-and-apply', 'force-apply'} else None
     deadline = time.monotonic() + 3600
     while True:
         with (STATE / 'control.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
+                if action == 'add':
+                    if port in profile_ports():
+                        raise ValueError(f'端口 {port} 已有配置')
+                    if listening(port) or running(port):
+                        raise ValueError(f'端口 {port} 已被占用，请换一个端口')
+                    path = profile_path(port)
+                    path.parent.mkdir(mode=0o700, exist_ok=True)
+                    defaults = DEFAULT | {'model': '27b', 'agents': 2, 'context': 32768, 'kv': 4, 'snapshots': 8}
+                    save_profile(port, defaults, None)
+                    return {'message': f'已添加实例 {port}，选择模型后即可启动'}
+                profile = profile_state(port)
+                if action == 'save':
+                    save_profile(port, values, profile['applied'])
+                    return {'message': f'已保存端口 {port} 的设置'}
+                if action == 'remove':
+                    if port == PRIMARY:
+                        raise ValueError('默认实例 8300 始终保留')
+                    if running(port) or listening(port):
+                        raise Busy(f'请先停止端口 {port} 的实例')
+                    profile_path(port).unlink()
+                    return {'message': f'已移除实例 {port} 的设置'}
                 if values is not None:
-                    return {'message': start(values, force=action == 'force-apply')}
-                if action == 'stop':
-                    quiet()
+                    return {'message': start(values, port=port, force=action == 'force-apply')}
+                if action in {'stop', 'force-stop'}:
+                    force = action == 'force-stop'
+                    if running(port):
+                        if not force:
+                            quiet(port)
+                    elif listening(port) and not stale_frontend(port, force=force):
+                        raise ValueError(f'端口 {port} 不属于控制台管理的 inferd')
                     try:
-                        required(run([LAUNCHER, 'stop']))
+                        required(run([LAUNCHER, 'stop', port], {'STOP_WAIT': '1'} if force else None))
                     except Exception:
-                        if probe('/_inferd_panel/live'):
-                            http('/_inferd_panel/resume', post=True)
+                        if not force and probe('/_inferd_panel/live', port=port):
+                            http('/_inferd_panel/resume', post=True, port=port)
                         raise
-                    return {'message': 'inferd 已停止，模型已卸载'}
+                    if force and listening(port):
+                        raise RuntimeError(f'端口 {port} 仍有监听进程，请核对端口占用情况')
+                    return {'message': f'端口 {port} 的 inferd 已停止，模型已卸载'}
                 if action == 'sync':
-                    return {'message': sync_zcode()}
+                    return {'message': sync_zcode(port)}
                 raise ValueError('未知操作')
             except Busy:
                 if action != 'wait-and-apply' or time.monotonic() >= deadline:
@@ -364,7 +559,7 @@ def main(action):
 
 if __name__ == '__main__':
     try:
-        print(json.dumps(main(sys.argv[1]), ensure_ascii=False))
-    except (OSError, ValueError, RuntimeError, Busy, KeyError, StopIteration, subprocess.SubprocessError) as error:
+        print(json.dumps(main(sys.argv[1], read_port(sys.argv[2]) if len(sys.argv) > 2 else PRIMARY), ensure_ascii=False))
+    except (OSError, ValueError, RuntimeError, Busy, KeyError, TypeError, IndexError, StopIteration, subprocess.SubprocessError) as error:
         print(json.dumps({'error': str(error) or type(error).__name__}, ensure_ascii=False))
         sys.exit(1)

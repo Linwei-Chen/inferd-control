@@ -1,0 +1,302 @@
+"""多实例管理与 Zcode 路由的回归。测试仅使用临时配置。"""
+
+from contextlib import ExitStack
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
+
+import manage
+
+
+class InstanceTests(unittest.TestCase):
+    def setUp(self):
+        stack = self.enterContext(ExitStack())
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        self.state = self.root / 'settings'
+        self.settings = self.state / 'settings.json'
+        self.applied = self.state / 'applied.json'
+        self.provider = self.root / 'provider_config.json'
+        runner = self.root / 'run.sh'
+        runner.touch()
+        stack.enter_context(patch.multiple(manage, STATE=self.state, SETTINGS=self.settings,
+                                           APPLIED=self.applied, PROVIDER=self.provider, RUNNER=runner,
+                                           PREFILL_RUNNER=self.root/'no-prefill-runner'))
+        self.running = stack.enter_context(patch.object(manage, 'running', return_value=False))
+        self.listening = stack.enter_context(patch.object(manage, 'listening', return_value=False))
+        self.read = stack.enter_context(patch.object(manage, 'http'))
+        self.probe = stack.enter_context(patch.object(manage, 'probe', return_value=None))
+
+    def add(self):
+        return manage.main('add', 8301)
+
+    def save(self, port, **fields):
+        with patch('sys.stdin', io.StringIO(json.dumps(fields))):
+            return manage.main('save', port)
+
+    def checkpoint(self, name):
+        path = self.root / name
+        path.mkdir()
+        (path / 'config.json').write_text('{}')
+        return path
+
+    def zcode_template(self):
+        provider = {'providerId': 'inferd-local', 'providerName': 'Primary', 'enabled': True,
+                    'config': {'api': {'type': 'openai-chat-completions', 'baseUrl': 'http://127.0.0.1:8300/v1'},
+                               'access': {'type': 'api-key', 'apiKey': 'fixture-primary-key'},
+                               'personalModelIds': ['flash', 'old-alias']}}
+        model = {'providerId': 'inferd-local', 'modelId': 'flash',
+                 'config': {'properties': {'contextWindow': 262144, 'inputFormat': {'supportsImage': True}},
+                            'optionSpecs': {'maxOutputTokens': {'max': 32768}}}}
+        primary = {'config': {'providerConfigRules': {'providerRules': [provider]},
+                              'modelConfigRules': {'providerModelRules': [model]}}}
+        manage.atomic_json(self.provider, primary)
+        return provider, model
+
+    def test_default_instance_reads_legacy_files_and_new_settings_stay_separate(self):
+        self.state.mkdir()
+        manage.atomic_json(self.settings, {'model': 'flash-next', 'kv': 28})
+        manage.atomic_json(self.applied, {'model': 'flash-next', 'agents': 18})
+        self.add()
+        before = self.settings.read_bytes()
+        previous = self.applied.read_bytes()
+        self.save(8301, model='/models/dense', kv=6, agents=2, kvPrecision='bf16')
+        self.assertEqual(self.settings.read_bytes(), before)
+        self.assertEqual(self.applied.read_bytes(), previous)
+        primary = manage.main('state')
+        secondary = manage.main('state', 8301)
+        self.assertEqual(primary['applied']['agents'], 18)
+        self.assertEqual(primary['settings']['kv'], 28)
+        self.assertEqual(secondary['settings']['kv'], 6)
+        self.assertEqual(primary['settings']['kvPrecision'], '8-bit')
+        self.assertEqual(primary['applied']['kvPrecision'], '8-bit')
+        self.assertEqual(secondary['settings']['kvPrecision'], 'bf16')
+        self.assertIsNone(secondary['applied'])
+        self.assertEqual([profile['port'] for profile in secondary['instances']], [8300, 8301])
+
+    def test_duplicate_and_occupied_ports_and_default_removal(self):
+        self.add()
+        with self.assertRaisesRegex(ValueError, '已有配置'):
+            self.add()
+        self.listening.return_value = True
+        with self.assertRaisesRegex(ValueError, '占用'):
+            manage.main('add', 8302)
+        with self.assertRaisesRegex(manage.Busy, '先停止'):
+            manage.main('remove', 8301)
+        self.listening.return_value = False
+        manage.main('remove', 8301)
+        self.assertEqual(manage.profile_ports(), [8300])
+        with self.assertRaisesRegex(ValueError, '始终保留'):
+            manage.main('remove', 8300)
+        for port in ('65536', '0', '１２３４', '8301/../../'):
+            with self.assertRaises(ValueError):
+                manage.read_port(port)
+
+    def test_preview_and_spill_namespace(self):
+        target = self.checkpoint('dense')
+        disk = self.root / 'disk'
+        disk.mkdir()
+        draft = manage.DEFAULT | {'model': str(target), 'spillPath': str(disk)}
+        preview = subprocess.CompletedProcess([], 0, f'model     {target}\nengine    MTP=0\n', '')
+        with patch.object(manage, 'run', return_value=preview) as run:
+            command, env, _ = manage.startup(draft, port=8301)
+        self.assertIn(8301, run.call_args.args[0])
+        self.assertEqual(command[1], 8301)
+        self.assertEqual(env['SPILL_DIR'], str(disk / 'inferd-8301'))
+        self.assertEqual(manage.spill_directory(draft, 8300), disk)
+        self.assertFalse((disk / 'inferd-8301').exists())
+
+    def test_kv_precision_reaches_preview_and_runner(self):
+        self.add()
+        target = self.checkpoint('dense')
+        preview = subprocess.CompletedProcess([], 0, f'model     {target}\nengine    MTP=0\n', '')
+        with patch.object(manage, 'run', return_value=preview):
+            for port, precision, flag, label in ((8300, '8-bit', '1', '8-bit'), (8301, 'bf16', '0', 'BF16')):
+                values = manage.validate({'model': str(target), 'kvPrecision': precision})
+                command, env, _ = manage.startup(values, port=port)
+                self.assertEqual(command[1], port)
+                self.assertEqual(env['KV8'], flag)
+                self.assertEqual(env['KV4'], '0')
+                with patch('sys.stdin', io.StringIO(json.dumps(values))):
+                    self.assertIn(f'GiB · {label}', manage.main('preview', port)['message'])
+            manage.atomic_json(target/'config.json', {'model_type': 'gemma4'})
+            gemma = manage.validate({'model': str(target)})
+            self.assertEqual(manage.startup(gemma)[1]['KV8'], '0')
+        with self.assertRaisesRegex(ValueError, 'KV 缓存精度'):
+            manage.validate({'kvPrecision': '4-bit'})
+
+    def test_apply_records_kv_precision_only_for_selected_port(self):
+        self.add()
+        target = self.checkpoint('dense')
+        previous = manage.profile_state(8300)['settings']
+        manage.save_profile(8300, previous, previous, started=True)
+        values = manage.validate({'model': str(target), 'kvPrecision': 'bf16'})
+        preview = subprocess.CompletedProcess([], 0, f'model     {target}\nengine    MTP=0\n', '')
+        started = subprocess.CompletedProcess([], 0, 'inferd: bf16 KV', '')
+        self.read.side_effect = [{'data': [{'root': target.name, 'max_model_len': values['context']}]},
+                                 {'online': True}]
+        with patch.object(manage, 'run', side_effect=[preview, started]) as run, \
+             patch.object(manage, 'sync_zcode', return_value=''):
+            manage.start(values, port=8301)
+        self.assertEqual(run.call_args.args[0][1], 8301)
+        self.assertEqual(run.call_args.args[1]['KV8'], '0')
+        self.assertEqual(manage.profile_state(8301)['applied']['kvPrecision'], 'bf16')
+        self.assertEqual(manage.profile_state(8300)['applied']['kvPrecision'], '8-bit')
+
+    def test_zcode_port_routes_with_identical_model_ids_and_unrelated_settings(self):
+        self.add()
+        primary, model = self.zcode_template()
+        self.running.return_value = True
+        self.read.return_value = {'data': [{'id': 'flash', 'max_model_len': 32768}]}
+        self.probe.return_value = {'supports_images': False}
+        manage.sync_zcode(8301)
+        first = self.provider.read_bytes()
+        manage.sync_zcode(8301)
+        self.assertEqual(first, self.provider.read_bytes())
+        self.assertEqual(len(list(self.root.glob('provider_config.json.bak-inferd-panel-*'))), 1)
+        cfg = json.loads(first)['config']
+        p0, p1 = cfg['providerConfigRules']['providerRules']
+        m0, m1 = cfg['modelConfigRules']['providerModelRules']
+        self.assertEqual(p0, primary)
+        self.assertEqual(m0, model)
+        self.assertEqual(p1['providerId'], 'inferd-local-8301')
+        self.assertEqual(p1['config']['api']['baseUrl'], 'http://127.0.0.1:8301/v1')
+        self.assertEqual(p1['config']['access']['apiKey'], 'unused')
+        self.assertEqual(p1['config']['personalModelIds'], ['flash'])
+        self.assertEqual(m1['config']['properties']['contextWindow'], 32768)
+        self.assertFalse(m1['config']['properties']['inputFormat']['supportsImage'])
+        self.assertEqual(m1['providerId'], 'inferd-local-8301')
+        self.read.assert_called_with('/v1/models', port=8301)
+        self.read.return_value = {'data': [{'id': 'dense', 'max_model_len': 32768}]}
+        manage.sync_zcode(8301)
+        cfg = json.loads(self.provider.read_bytes())['config']
+        self.assertEqual(cfg['providerConfigRules']['providerRules'][1]['config']['personalModelIds'], ['dense'])
+        self.assertEqual(len(cfg['modelConfigRules']['providerModelRules']), 3)
+
+    def test_zcode_provider_collision_leaves_config_untouched(self):
+        self.zcode_template()
+        doc = json.loads(self.provider.read_bytes())
+        providers = doc['config']['providerConfigRules']['providerRules']
+        providers.append({'providerId': 'inferd-local-8301',
+                          'config': {'api': {'baseUrl': 'http://127.0.0.1:9999/v1'}}})
+        manage.atomic_json(self.provider, doc)
+        original = self.provider.read_bytes()
+        self.running.return_value = True
+        self.read.return_value = {'data': [{'id': 'flash', 'max_model_len': 32768}]}
+        with self.assertRaisesRegex(ValueError, '地址.*不符'):
+            manage.sync_zcode(8301)
+        self.assertEqual(original, self.provider.read_bytes())
+
+    def test_27b_mtp_head_is_not_supported_by_installed_engine(self):
+        target = self.checkpoint('dense')
+        manage.atomic_json(target/'config.json', {'text_config': {'model_type': 'qwen3_5_text',
+                                                                  'mtp_num_hidden_layers': 1}})
+        values = manage.DEFAULT | {'model': str(target), 'draftMode':'mtp'}
+        preview = subprocess.CompletedProcess([], 0, f'model     {target}\nengine    DRAFT= MTP=0\n', '')
+        with patch.object(manage, 'run', return_value=preview):
+            with self.assertRaisesRegex(ValueError, '不加载内置 MTP'):
+                manage.startup(values, port=8301)
+            _, env, _ = manage.startup(values, original=True, port=8301)
+        self.assertEqual(env['MTP'], '0')
+
+    def test_recovers_own_frontend_with_dead_engine(self):
+        self.add()
+        self.listening.return_value = True
+        own = subprocess.CompletedProcess([], 3, 'front end 63000  (saved process)\ninferd    not running\n', '')
+        stopped = subprocess.CompletedProcess([], 0, '', '')
+        self.probe.return_value = {'online': False, 'requests': [], 'active_http': 0}
+        with patch.object(manage, 'run', side_effect=[own, stopped]) as run:
+            self.assertIn('已停止', manage.main('stop', 8301)['message'])
+        self.assertEqual([call.args[0][1:] for call in run.call_args_list], [['status', 8301], ['stop', 8301]])
+        self.probe.return_value = {'online': False, 'requests': [], 'active_http': 1}
+        with patch.object(manage, 'run', return_value=own), self.assertRaises(manage.Busy):
+            manage.stale_frontend(8301)
+        foreign = subprocess.CompletedProcess([], 3, own.stdout + 'other     pid 9 holds the port\n', '')
+        with patch.object(manage, 'run', return_value=foreign):
+            self.assertFalse(manage.stale_frontend(8301, force=True))
+
+    def test_stop_drains_selected_endpoint_and_preserves_siblings(self):
+        self.add()
+        self.running.side_effect = lambda port: port == 8301
+        self.probe.return_value = {'ok': True}
+        with patch.object(manage, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')) as run:
+            manage.main('stop', 8301)
+        self.read.assert_called_once_with('/_inferd_panel/drain', post=True, port=8301)
+        self.assertEqual(run.call_args.args[0][1:], ['stop', 8301])
+        self.read.side_effect = HTTPError('http://127.0.0.1:8301', 409, 'busy', {}, None)
+        with patch.object(manage, 'run') as run, self.assertRaises(manage.Busy):
+            manage.main('stop', 8301)
+        run.assert_not_called()
+
+    def test_force_stop_skips_drain_and_passes_short_grace_for_one_port(self):
+        self.add()
+        self.running.side_effect = lambda port: port == 8301
+        result = subprocess.CompletedProcess([], 0, '', '')
+        with patch.object(manage, 'run', return_value=result) as run:
+            self.assertIn('已卸载', manage.main('force-stop', 8301)['message'])
+        run.assert_called_once_with([manage.LAUNCHER, 'stop', 8301], {'STOP_WAIT': '1'})
+        self.read.assert_not_called()
+
+    def test_force_stop_rejects_foreign_listener(self):
+        self.add()
+        self.listening.return_value = True
+        unowned = subprocess.CompletedProcess([], 3, 'other     pid 800 holds the port\n', '')
+        with patch.object(manage, 'run', return_value=unowned) as run:
+            with self.assertRaisesRegex(ValueError, '不属于'):
+                manage.main('force-stop', 8301)
+        run.assert_called_once_with([manage.LAUNCHER, 'status', 8301], timeout=6)
+
+    def test_failed_secondary_start_only_stops_its_port(self):
+        self.add()
+        target = self.checkpoint('dense')
+        command = [target / 'run.sh', 8301]
+        env = {'DRAFT': '', 'SPILL_DIR': '', 'INFERD_PANEL_PREFILL': '0'}
+        self.read.return_value = {'data': [{'root': 'wrong', 'max_model_len': 32768}]}
+        with patch.object(manage, 'startup', return_value=(command, env, target)), \
+             patch.object(manage, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')) as run:
+            with self.assertRaisesRegex(RuntimeError, '模型或上下文'):
+                manage.start(manage.profile_state(8301)['settings'], port=8301)
+        self.assertEqual([call.args[0][1:] for call in run.call_args_list], [[8301], ['stop', 8301]])
+        self.assertIsNone(manage.profile_state(8301)['applied'])
+
+    def test_restart_failure_restores_same_port_and_settings(self):
+        self.add()
+        target = self.checkpoint('dense')
+        previous = manage.profile_state(8301)['settings']
+        manage.save_profile(8301, previous, previous, started=True)
+        requested = previous | {'kv': 6}
+        self.running.side_effect = lambda port: port == 8301
+        env = {'DRAFT': '', 'SPILL_DIR': '', 'INFERD_PANEL_PREFILL': '0'}
+        command = [target / 'run.sh', 8301]
+        bad = subprocess.CompletedProcess([], 1, '', 'fixture load error')
+        okay = subprocess.CompletedProcess([], 0, '', '')
+        with patch.object(manage, 'startup', side_effect=[(command, env.copy(), target),
+                                                        (command, env.copy(), target)]) as startup, \
+             patch.object(manage, 'run', side_effect=[bad, okay]) as run, \
+             patch.object(manage, 'quiet') as quiet:
+            with self.assertRaisesRegex(RuntimeError, 'fixture load error'):
+                manage.start(requested, port=8301)
+        quiet.assert_called_once_with(8301)
+        self.assertEqual([call.args[0][1] for call in run.call_args_list], [8301, 8301])
+        startup.assert_called_with(previous, original=True, port=8301)
+        self.assertEqual(manage.profile_state(8301)['applied'], previous)
+
+    def test_low_memory_rejects_new_instance_before_launch(self):
+        self.add()
+        self.running.side_effect = lambda port: port == 8300
+        target = self.checkpoint('dense')
+        (target / 'model.safetensors').write_bytes(b'fixture')
+        values = manage.profile_state(8301)['settings']
+        memory = subprocess.CompletedProcess([], 0, str(32 << 30), '')
+        pressure = subprocess.CompletedProcess([], 0, 'System-wide memory free percentage: 5%', '')
+        with patch.object(manage, 'run', side_effect=[memory, pressure]):
+            with self.assertRaisesRegex(ValueError, '另一个实例已在运行'):
+                manage.start_memory_check(target, {'DRAFT': ''}, values, 8301)
+
+
+if __name__ == '__main__':
+    unittest.main()

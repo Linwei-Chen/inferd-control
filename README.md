@@ -6,7 +6,7 @@ Inferd Control is an independent SwiftUI menu-bar app for [inferd](https://githu
 
 - Watch aggregate Prefill and Decode in the menu bar. The popover shows per-request progress, timings, and recent results.
 - See which images are being encoded, how many embeddings were reused, and how much memory the vision and KV caches use.
-- Choose local checkpoints, set context and concurrency, configure decoding and caches, and restart safely when idle.
+- Run multiple checkpoints on separate localhost ports, with independent context, concurrency, decoding and cache settings.
 - Optionally sync the local model list to an existing Zcode provider. Other clients can use the localhost OpenAI-compatible endpoint directly.
 
 ## Install
@@ -27,7 +27,19 @@ open "$HOME/Applications/Inferd Control.app"
 
 Use `zsh install.sh` alone for the app and basic monitoring. The two patch scripts stage a separate engine directory. They keep the upstream installation and installed models available for rollback. Run `zsh install-vision-cache.sh --restore` to choose the standard vision frontend for the next start.
 
+Under **模型与设置 → 上下文与调度 → KV 缓存精度**, choose 8-bit (default) or BF16. Each instance applies its own setting on restart. Gemma 4 uses BF16.
+
 Open **模型与设置**, choose a compatible model, preview, and start it. The public defaults target the 27B preset with a 32K context, four requests and a 4 GiB KV pool. For other workloads use the [upstream sizing guide](https://github.com/Incept5-AI/inferd/blob/v0.4.5/docs/MACHINES.md). The app expects a trusted loopback server at `http://127.0.0.1:8300/v1`. Zcode sync is optional and only runs when you click **同步 Zcode**. It expects a pre-existing provider with the ID `inferd-local` and a model configuration to use as the template.
+
+## Run multiple models
+
+Use **实例** at the top of the panel to select a server. Port 8300 reads the existing settings and uses the existing Zcode provider. Click **+**, select an unused local port such as 8301, and choose a checkpoint for that instance. New instances start with a 32K context, 2 concurrent requests, a 4 GiB KV pool, and 8 snapshots. Saving settings leaves the process running with its applied settings until the next restart.
+
+Start, stop and restart operate on the selected port. Force unload cancels active and queued requests on that port. The menu bar, monitor, log controls and **复制 API 地址** all follow the selected instance. The endpoints are independent, for example `http://127.0.0.1:8300/v1` and `http://127.0.0.1:8301/v1`.
+
+To register an additional endpoint with Zcode, select it while running and click **同步 Zcode**. The app creates an independent provider such as `inferd-local-8301` using the `inferd-local` rule as a template. Stopped instances keep their provider rules so saved conversations can reconnect after a restart.
+
+Each process has its own KV, vision cache and settings. For supported SSD caches, each added instance uses an `inferd-<port>` directory under its selected folder. All processes share the same physical memory and GPU. The app checks estimated free memory against the loaded weight and cache sizes when another managed instance is running.
 
 ## What the patches do
 
@@ -39,7 +51,7 @@ Open **模型与设置**, choose a compatible model, preview, and start it. The 
 
 ```zsh
 python3 -m pip install numpy
-python3 -m unittest -v test_vision_feature_cache
+python3 -m unittest -v test_instances test_vision_feature_cache
 swiftc -typecheck -parse-as-library InferdMenu.swift
 PYTHONPATH="$HOME/.local/opt/inferd-0.4.5-panel/frontend" \
   "$HOME/.venvs/inferd/bin/python" tools/test_vision_source_cache.py
