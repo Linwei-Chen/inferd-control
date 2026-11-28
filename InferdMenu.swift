@@ -170,6 +170,9 @@ enum MenuStyle: String, CaseIterable, Codable {
 
 struct MenuAppearance: Codable, Equatable {
     private static let storageKey = "inferd.menuAppearance.v1"
+    static let inset: CGFloat = 2
+    static let spacing: CGFloat = 2
+    static let unitsWidth: CGFloat = 22
     var style = MenuStyle.numbers
     var decodeFirst = false
     var showUnits = false
@@ -197,11 +200,27 @@ struct MenuAppearance: Codable, Equatable {
 
     var phases: [SpeedPhase] { decodeFirst ? Array(style.phases.reversed()) : style.phases }
 
+    var phaseWidth: CGFloat {
+        switch style {
+        case .numbers: 0
+        case .detailed: 37
+        default: 9
+        }
+    }
+
+    var speedWidth: CGFloat { decimal ? 33 : 26 }
+    var modeWidth: CGFloat { showMode ? (style == .detailed ? 20 : 9) : 0 }
+
     var width: CGFloat {
-        guard style != .icon else { return 30 }
-        let label: CGFloat = style == .numbers ? 0 : style == .detailed ? 40 : 13
-        let cell: CGFloat = (decimal ? 49 : 42) + label + (showUnits ? 25 : 0) + (showMode ? 23 : 0)
-        return style == .singleLine ? cell * 2 + 4 : cell
+        guard style != .icon else { return 26 }
+        let columns = [phaseWidth, speedWidth, showUnits ? Self.unitsWidth : 0, modeWidth].filter { $0 > 0 }
+        let row = columns.reduce(0, +) + CGFloat(columns.count - 1) * Self.spacing
+        return (style == .singleLine ? row * 2 + Self.spacing : row) + Self.inset * 2
+    }
+
+    func visibleMode(_ mode: String) -> String {
+        guard style != .detailed else { return mode }
+        return mode == "平均" ? "均" : String(mode.prefix(1))
     }
 
     func speedText(_ value: Double?) -> String {
@@ -738,7 +757,7 @@ struct Panel: View {
                 HStack {
                     Text("当前预览").foregroundStyle(.secondary)
                     Spacer()
-                    StatusReadout(console: console)
+                    StatusReadout(console.appearance, live: console.live)
                         .frame(width: console.appearance.width, height: 24)
                         .background(.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 5))
                 }.font(.caption)
@@ -824,37 +843,37 @@ struct Panel: View {
                 Text("默认 256 MiB，0 关闭。应用并重启后生效。")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            DisclosureGroup("更多设置") {
-                VStack(alignment: .leading, spacing: 9) {
-                    Picker("INT8 激活预填充（QA8）", selection: $console.settings.qa8) {
-                        Text("自动").tag("auto"); Text("开").tag("on"); Text("关").tag("off")
+            box("读入与 SSD 缓存") {
+                Picker("INT8 激活预填充（QA8）", selection: $console.settings.qa8) {
+                    Text("自动").tag("auto"); Text("开").tag("on"); Text("关").tag("off")
+                }
+                Picker("量化 Prompt GEMM（PF8）", selection: $console.settings.pf8) {
+                    Text("自动").tag("auto"); Text("开").tag("on"); Text("关").tag("off")
+                }
+                pathField("SSD 缓存目录，留空即关", $console.settings.spillPath)
+                if !console.settings.spillPath.isEmpty {
+                    if console.selectedPort != Console.primaryPort {
+                        Text("本实例把缓存保存到该目录下的 inferd-\(console.selectedPort)。")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
-                    Picker("量化 Prompt GEMM（PF8）", selection: $console.settings.pf8) {
-                        Text("自动").tag("auto"); Text("开").tag("on"); Text("关").tag("off")
-                    }
-                    pathField("SSD 缓存目录，留空即关", $console.settings.spillPath)
-                    if !console.settings.spillPath.isEmpty {
-                        if console.selectedPort != Console.primaryPort {
-                            Text("本实例把缓存保存到该目录下的 inferd-\(console.selectedPort)。")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        integer("SSD 上限（GiB）", $console.settings.spillGiB)
-                        Toggle("保留跨重启恢复", isOn: $console.settings.persist)
-                    }
-                    Text("Flash-Next 当前只支持内存缓存。")
-                        .font(.caption).foregroundStyle(.secondary)
-                    HStack {
-                        TextField("Temperature", text: $console.settings.temperature)
-                        TextField("Top P", text: $console.settings.topP)
-                        TextField("Top K", text: $console.settings.topK)
-                    }.textFieldStyle(.roundedBorder)
-                    Picker("默认思考", selection: $console.settings.thinking) {
-                        Text("按模型").tag("auto"); Text("关").tag("none"); Text("低").tag("low")
-                        Text("中").tag("medium"); Text("极高").tag("xhigh")
-                    }
-                    Text("客户端传入的值优先。留空时，inferd 温度用 0.7，Top P 和 Top K 采用权重提供的默认值，思考按对话模板。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }.padding(.top, 8)
+                    integer("SSD 上限（GiB）", $console.settings.spillGiB)
+                    Toggle("保留跨重启恢复", isOn: $console.settings.persist)
+                }
+                Text("Flash-Next 当前只支持内存缓存。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            box("采样与思考") {
+                HStack {
+                    TextField("Temperature", text: $console.settings.temperature)
+                    TextField("Top P", text: $console.settings.topP)
+                    TextField("Top K", text: $console.settings.topK)
+                }.textFieldStyle(.roundedBorder)
+                Picker("默认思考", selection: $console.settings.thinking) {
+                    Text("按模型").tag("auto"); Text("关").tag("none"); Text("低").tag("low")
+                    Text("中").tag("medium"); Text("极高").tag("xhigh")
+                }
+                Text("客户端传入的值优先。留空时，inferd 温度用 0.7，Top P 和 Top K 采用权重提供的默认值，思考按对话模板。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             HStack {
                 Button("预览") { console.command("preview") }
@@ -921,86 +940,111 @@ struct Panel: View {
     }
 }
 
-struct StatusReadout: View {
-    @ObservedObject var console: Console
+private struct StatusReadout: View, Equatable {
+    private struct Line: Equatable {
+        let phase: SpeedPhase
+        let speed: String
+        let mode: String
+    }
 
-    private func reading(for phase: SpeedPhase) -> SpeedReading {
-        let live = console.live
-        switch phase {
-        case .prefill:
-            return SpeedReading(active: live?.prefillActive == true, live: live?.prefillRate,
-                                average: live?.prefillAverage)
-        case .decode:
-            return SpeedReading(active: live?.decodeActive ?? ((live?.decode ?? 0) > 0), live: live?.decode,
-                                average: live?.decodeAverage)
+    let appearance: MenuAppearance
+    private let lines: [Line]
+
+    init(_ appearance: MenuAppearance, live: Live?) {
+        self.appearance = appearance
+        lines = appearance.phases.map { phase in
+            let reading: SpeedReading
+            switch phase {
+            case .prefill:
+                reading = SpeedReading(active: live?.prefillActive == true, live: live?.prefillRate,
+                                       average: live?.prefillAverage)
+            case .decode:
+                reading = SpeedReading(active: live?.decodeActive ?? ((live?.decode ?? 0) > 0), live: live?.decode,
+                                       average: live?.decodeAverage)
+            }
+            let (value, mode) = reading.shown(allowAverage: appearance.showAverage)
+            return Line(phase: phase, speed: appearance.speedText(value), mode: mode)
         }
     }
 
-    private func line(_ phase: SpeedPhase) -> some View {
-        let appearance = console.appearance
-        let (value, mode) = reading(for: phase).shown(allowAverage: appearance.showAverage)
-        let speed = appearance.speedText(value)
-        return HStack(spacing: 3) {
+    var accessibilityValue: String {
+        lines.map { "\($0.phase.rawValue) \($0.mode) \($0.speed)" }.joined(separator: "，")
+    }
+
+    private func line(_ reading: Line) -> some View {
+        let phase = reading.phase
+        return HStack(spacing: MenuAppearance.spacing) {
             if appearance.style != .numbers {
                 Text(appearance.style == .detailed ? phase.rawValue : String(phase.rawValue.prefix(1)))
-                    .frame(width: appearance.style == .detailed ? 37 : 10, alignment: .leading)
+                    .frame(width: appearance.phaseWidth, alignment: .leading)
             }
-            Text(speed).monospacedDigit()
-                .frame(maxWidth: .infinity, alignment: appearance.style == .numbers ? .center : .trailing)
-            if appearance.showUnits { Text("tok/s").foregroundStyle(.secondary) }
-            if appearance.showMode { Text(mode).foregroundStyle(.secondary).frame(width: 20, alignment: .trailing) }
+            Text(reading.speed).monospacedDigit()
+                .minimumScaleFactor(0.7)
+                .frame(width: appearance.speedWidth, alignment: appearance.style == .numbers ? .center : .trailing)
+            if appearance.showUnits {
+                Text("tok/s").foregroundStyle(.secondary)
+                    .frame(width: MenuAppearance.unitsWidth, alignment: .leading)
+            }
+            if appearance.showMode {
+                Text(appearance.visibleMode(reading.mode)).foregroundStyle(.secondary)
+                    .frame(width: appearance.modeWidth, alignment: .trailing)
+            }
         }.accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(phase.rawValue) \(mode) \(speed)")
+            .accessibilityLabel("\(phase.rawValue) \(reading.mode) \(reading.speed)")
     }
 
     var body: some View {
         Group {
-            switch console.appearance.style {
+            switch appearance.style {
             case .icon:
                 Image(systemName: "gauge.with.dots.needle.50percent")
                     .font(.system(size: 13, weight: .medium)).accessibilityLabel("inferd 控制台")
             case .singleLine:
-                HStack(spacing: 4) { ForEach(console.appearance.phases, id: \.self, content: line) }
+                HStack(spacing: MenuAppearance.spacing) { ForEach(lines, id: \.phase, content: line) }
             default:
-                VStack(spacing: 0) { ForEach(console.appearance.phases, id: \.self, content: line) }
+                VStack(spacing: 0) { ForEach(lines, id: \.phase, content: line) }
             }
-        }.font(.system(size: 9, weight: .medium)).lineLimit(1).padding(.horizontal, 3)
+        }.font(.system(size: 9, weight: .medium)).lineLimit(1).padding(.horizontal, MenuAppearance.inset)
     }
-}
-
-final class StatusDisplay: NSHostingView<StatusReadout> {
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
 @MainActor final class MenuDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let console = Console()
     private var status: NSStatusItem?
-    private var appearanceUpdates: AnyCancellable?
+    private var readoutUpdates: AnyCancellable?
     private var outsideClickMonitor: Any?
     private let popover = NSPopover()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let item = NSStatusBar.system.statusItem(withLength: console.appearance.width)
+        item.autosaveName = "InferdControl"
         status = item
         if let button = item.button {
-            let view = StatusDisplay(rootView: StatusReadout(console: console))
-            view.translatesAutoresizingMaskIntoConstraints = false
-            button.addSubview(view)
-            NSLayoutConstraint.activate([
-                view.leadingAnchor.constraint(equalTo: button.leadingAnchor),
-                view.trailingAnchor.constraint(equalTo: button.trailingAnchor),
-                view.topAnchor.constraint(equalTo: button.topAnchor),
-                view.bottomAnchor.constraint(equalTo: button.bottomAnchor)
-            ])
+            button.imagePosition = .imageOnly
             button.setAccessibilityLabel("inferd 控制台")
             button.target = self
             button.action = #selector(togglePanel)
         }
-        appearanceUpdates = console.$appearance.removeDuplicates().sink { [weak item] style in
-            item?.length = style.width
-            let order = style.phases.map(\.rawValue).joined(separator: style.style == .singleLine ? "，" : " → ")
-            item?.button?.toolTip = order.isEmpty ? "inferd 控制台" : "inferd · \(order) · tok/s"
-        }
+        readoutUpdates = console.$appearance.combineLatest(console.$live)
+            .map { StatusReadout($0, live: $1) }
+            .removeDuplicates()
+            .sink { [weak item] readout in
+                guard let item, let button = item.button else { return }
+                let style = readout.appearance
+                if item.length != style.width { item.length = style.width }
+                let size = NSSize(width: style.width, height: NSStatusBar.system.thickness)
+                // 使用原生按钮绘制读数，让系统直接处理菜单栏排序手势。
+                let renderer = ImageRenderer(content: readout.frame(width: size.width, height: size.height))
+                renderer.scale = 2
+                if let image = renderer.nsImage {
+                    image.size = size
+                    image.isTemplate = true
+                    button.image = image
+                }
+                let order = style.phases.map(\.rawValue).joined(separator: style.style == .singleLine ? "，" : " → ")
+                button.toolTip = order.isEmpty ? "inferd 控制台" : "inferd · \(order) · tok/s"
+                button.setAccessibilityValue(readout.accessibilityValue)
+            }
         popover.behavior = .transient
         popover.delegate = self
         popover.contentSize = NSSize(width: 480, height: 600)

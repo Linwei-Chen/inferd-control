@@ -9,6 +9,10 @@ Inferd Control is an independent SwiftUI menu-bar app for [inferd](https://githu
 - Run multiple checkpoints on separate localhost ports, with independent context, concurrency, decoding and cache settings.
 - Optionally sync the local model list to an existing Zcode provider. Other clients can use the localhost OpenAI-compatible endpoint directly.
 
+## Version 1.1.5
+
+The default two-line readout uses a narrower, fixed-width menu item. Hold Command and drag the status item to reorder it in the macOS menu bar. The app displays the live Prefill and Decode rates when available and can show recent averages between requests. Prefill, SSD cache and sampling controls are visible directly in **模型与设置**.
+
 ## Install
 
 Requires an Apple Silicon Mac, the Swift compiler from Xcode or Command Line Tools, and the upstream **inferd v0.4.5** build for the installed macOS. See the [upstream release](https://github.com/Incept5-AI/inferd/releases/tag/v0.4.5) for supported macOS versions, assets, verified checksums, and source-build instructions.
