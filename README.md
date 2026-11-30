@@ -9,6 +9,10 @@ Inferd Control is an independent SwiftUI menu-bar app for [inferd](https://githu
 - Run multiple checkpoints on separate localhost ports, with independent context, concurrency, decoding and cache settings.
 - Optionally sync the local model list to an existing Zcode provider. Other clients can use the localhost OpenAI-compatible endpoint directly.
 
+## Version 1.1.15
+
+The matching inferd 0.5.3 build provides live Prefill and periodic KV cache statistics for Qwen. Flash-Next can use its checkpoint's QSA budget or select 2,048, 4,096, or 8,192. Existing 0.5.1 and 0.4.5 installations remain supported.
+
 ## Version 1.1.14
 
 Open **模型与设置 → 推理预设与精度** to see what `exact`, `fast` and `legacy` select. The card shows the preset defaults for attention queries, INT8 activations, expert Prefill and Flash-Next's attention and router precision. KV precision, QA8 and PF8 are editable here. The running preset is shown separately from the current selection. Kernel use can depend on the checkpoint, hardware and batch size. Scheduling stays under **上下文与调度**.
@@ -37,11 +41,12 @@ The default two-line readout uses a narrower, fixed-width menu item. Hold Comman
 
 ## Install
 
-Requires an Apple Silicon Mac, the Swift compiler from Xcode or Command Line Tools, and the upstream inferd build for the installed macOS. Inferd Control 1.1.15 selects **inferd 0.5.3** when its matching control build is installed. Keep the [0.5.1](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.1) setup for rollback. Stock and patched binaries use the libraries from their own release.
+Inferd Control 1.1.15 supports **inferd 0.5.3** on Apple Silicon. This setup was verified on macOS 27. It requires the Swift compiler from Xcode or Command Line Tools.
 
-1. Verify and extract the [0.5.3 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.3) into `~/.local/opt`. The result should contain `~/.local/opt/inferd-0.5.3/build/BUILD-INFO` and `run.sh`. Use the matching upstream instructions if building on an older macOS.
+1. On macOS 27, download the Apple Silicon archive and its checksum. Verify it with `shasum -a 256 -c inferd-0.5.3-macos27-arm64.tar.gz.sha256`, then extract it into `~/.local/opt`. [inferd 0.5.3 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.3)
+   On macOS 26, check out the `v0.5.3` tag and run `zsh tools/package.sh 0.5.3` from `engine/` using the upstream Xcode and Metal toolchain setup. Extract the resulting archive into `~/.local/opt`. In either case, `~/.local/opt/inferd-0.5.3` should contain `run.sh` and `build/BUILD-INFO`. [Upstream source build instructions](https://github.com/Incept5-AI/inferd/blob/v0.5.3/README.md#building-from-source)
 2. From that upstream directory, run `zsh install.sh --model 27b` to install its Python environment and model, or run `zsh install.sh` and choose an existing compatible checkpoint. The image processor may also need `torchvision` matching the environment's PyTorch.
-3. From **this repository**, build the app. To show live native Prefill and periodic KV stats, build the optional native observer first.
+3. From the [Inferd Control 1.1.15 source directory](https://github.com/Linwei-Chen/inferd-control/releases/tag/v1.1.15), build the matching engine and install the menu-bar app.
 
 ```zsh
 curl -fL https://github.com/Incept5-AI/inferd/archive/aad79c9bedfa299deb19396948dadccdba6c5739.tar.gz -o inferd-v0.5.3-source.tar.gz
@@ -50,13 +55,13 @@ zsh install.sh
 open "$HOME/Applications/Inferd Control.app"
 ```
 
-The 0.5.3 observer installs into `~/.local/opt/inferd-0.5.3-panel` and provides native Prefill, periodic KV statistics and the three opt-in QSA budgets. The upstream frontend's `/v1/requests` endpoint reports the request stages. To build the previous observer, supply the 0.5.1 source archive and pass `0.5.1` to the same script. Unset `QSA_INDEXER_BUDGET` or use `0` to use the checkpoint setting. The 0.4.5-only scripts `build-prefill.sh` and `install-vision-cache.sh` remain available for existing installations.
+The matching build installs into `~/.local/opt/inferd-0.5.3-panel`. The app uses it for new starts when both 0.5.3 directories are present. Each build uses libraries from its own release. The upstream frontend's `/v1/requests` endpoint reports request stages. Leave QSA on **按模型** to use the value stored with the weights. To build telemetry for a 0.5.1 installation, supply its source archive and pass `0.5.1` to `build-observability.sh`. The 0.4.5 scripts `build-prefill.sh` and `install-vision-cache.sh` remain available. [inferd 0.5.1 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.1)
 
-For existing Qwen profiles, the app explicitly selects the configured KV precision and keeps the 0.4.x numerical policy with inferd's `legacy` preset. The stock v0.5.1 launcher's independent GLM Flash, DeepSeek and Hy4 servers and direct GGUF starts use their own launch options. Use the upstream CLI for those starts.
+For existing Qwen profiles, the app applies the saved numerical preset and KV precision. Use the upstream CLI to start the independent GLM Flash, DeepSeek and Hy4 servers or to load GGUF models directly.
 
 Under **模型与设置 → 上下文与调度 → KV 缓存精度**, choose 8-bit (default) or BF16. Each instance applies its own setting on restart. Gemma 4 uses BF16.
 
-Open **模型与设置**, choose a compatible model, preview, and start it. The public defaults target the 27B preset with a 32K context, four requests and a 4 GiB KV pool. For other workloads use the [upstream sizing guide](https://github.com/Incept5-AI/inferd/blob/v0.4.5/docs/MACHINES.md). The app expects a trusted loopback server at `http://127.0.0.1:8300/v1`. Zcode sync is optional and only runs when you click **同步 Zcode**. It expects a pre-existing provider with the ID `inferd-local` and a model configuration to use as the template.
+Open **模型与设置**, choose a compatible model, preview, and start it. The public defaults target the 27B preset with a 32K context, four requests and a 4 GiB KV pool. For other workloads use the [upstream sizing guide](https://github.com/Incept5-AI/inferd/blob/v0.5.3/docs/MACHINES.md). The app expects a trusted loopback server at `http://127.0.0.1:8300/v1`. Zcode sync is optional and only runs when you click **同步 Zcode**. It expects a pre-existing provider with the ID `inferd-local` and a model configuration to use as the template.
 
 ## Run multiple models
 
