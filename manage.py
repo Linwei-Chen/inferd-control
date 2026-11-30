@@ -26,6 +26,7 @@ LEGACY_RUNNER = HOME / '.local/opt/inferd-0.4.5/run.sh'
 LEGACY_PANEL = HOME / '.local/opt/inferd-0.4.5-panel/run.sh'
 CURRENT_RUNNER = HOME / '.local/opt/inferd-0.5.1/run.sh'
 CURRENT_PANEL = HOME / '.local/opt/inferd-0.5.1-panel/run.sh'
+CURRENT_QSA_PANEL = HOME / '.local/opt/inferd-0.5.1-panel-qsa/run.sh'
 RUNNER, PREFILL_RUNNER = ((CURRENT_RUNNER, CURRENT_PANEL) if CURRENT_RUNNER.is_file()
                           else (LEGACY_RUNNER, LEGACY_PANEL))
 LAUNCHER = RUNNER
@@ -33,7 +34,7 @@ PROVIDER = HOME / '.zcode/v2/provider_config.json'
 PRIMARY = 8300
 FLASH = 'Qwen3.8-Flash-Next-oQ4e-mtp'
 DEFAULT = {'model': '27b', 'draftMode': 'auto', 'draftPath': '', 'mtpDrafts': None, 'agents': 4,
-           'context': 32768, 'kv': 4, 'snapshots': 8, 'step': 2048,
+           'context': 32768, 'kv': 4, 'snapshots': 8, 'step': 2048, 'qsaBudget': None,
            'kvPrecision': '8-bit', 'qa8': 'auto', 'pf8': 'auto', 'spillPath': '', 'spillGiB': 64,
            'persist': True, 'temperature': '', 'topP': '', 'topK': '', 'thinking': 'auto',
            'imageMaxCount': 16, 'visionCacheMiB': 256, 'visionCachePolicy': 'lru'}
@@ -127,6 +128,8 @@ def run(argv, extra=None, timeout=530):
     env = {**os.environ, 'PATH': '/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin',
            'INFERD_MODELS': os.environ.get('INFERD_MODELS', str(HOME / 'models')), 'INFERD_HOST': '127.0.0.1',
            'INFERD_LOGS': str(HOME / 'inference/logs')}
+    # 控制台实例只按自身保存的预算启动。
+    env.pop('QSA_INDEXER_BUDGET', None)
     env.update(extra or {})
     return subprocess.run([str(item) for item in argv], env=env, text=True,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
@@ -168,6 +171,9 @@ def validate(user):
     drafts = values['mtpDrafts']
     if drafts is not None and (type(drafts) is not int or not 1 <= drafts <= 15):
         raise ValueError('MTP 每轮草稿数须为 1–15，或使用引擎默认值')
+    budget = values['qsaBudget']
+    if budget is not None and (type(budget) is not int or budget not in (2048, 4096)):
+        raise ValueError('QSA 注意力预算须为 2048、4096 或按模型')
     if type(values['persist']) is not bool:
         raise ValueError('SSD 重启恢复选项无效')
     return values
@@ -219,6 +225,11 @@ def spill_directory(values, port):
 def startup(values, original=False, *, port=PRIMARY, version=None):
     runner, panel = (LEGACY_RUNNER, LEGACY_PANEL) if version == '0.4.5' else (RUNNER, PREFILL_RUNNER)
     modern = runner == CURRENT_RUNNER
+    if modern and CURRENT_QSA_PANEL.is_file():
+        panel = CURRENT_QSA_PANEL
+    budget = values.get('qsaBudget')
+    if budget is not None and panel != CURRENT_QSA_PANEL:
+        raise ValueError('调整 QSA 注意力预算需先安装支持 QSA 设置的 inferd 0.5.1 引擎')
     if not runner.is_file():
         raise ValueError('请先按 README 安装 inferd 0.5.1')
     model = values['model']
@@ -253,6 +264,10 @@ def startup(values, original=False, *, port=PRIMARY, version=None):
     model_config = load(model_path / 'config.json', {})
     language = model_config.get('text_config', model_config)
     is_flash = (model_path.name == FLASH or str(language.get('model_type', '')).startswith('qwen4_exp'))
+    if budget is not None and (not str(language.get('model_type', '')).startswith('qwen4_exp')
+                               or language.get('indexer_compress_ratio') != 4
+                               or not language.get('indexer_head_dim')):
+        raise ValueError('QSA 注意力预算仅适用于使用 4-token 索引块的 Flash-Next')
     if is_flash:
         validate_flash_experts(model_path, model_config)
     if draft == 'mtp':
@@ -291,8 +306,10 @@ def startup(values, original=False, *, port=PRIMARY, version=None):
     if modern:
         env['INFERD_PRESET'] = 'legacy'
         env['PREFILL_STEP'] = str(values['step'])
+    if budget is not None:
+        env['QSA_INDEXER_BUDGET'] = str(budget)
     env['INFERD_PANEL_ENGINE_VERSION'] = '0.5.1' if modern else '0.4.5'
-    native_prefill = panel.is_file() and (not original or version is not None)
+    native_prefill = panel.is_file() and (not original or version is not None or budget is not None)
     env['INFERD_PANEL_PREFILL'] = str(int(native_prefill))
     command = [panel if native_prefill else runner, port, values['agents'], values['step'], values['kv'],
                values['snapshots'], values['context']]
@@ -416,7 +433,7 @@ def state(port):
         entry = profile_state(number)
         instances.append({'port': number, 'model': entry['settings']['model'],
                           'appliedModel': entry['applied']['model'] if entry['applied'] else None})
-    return {**profile_state(port), 'instances': instances}
+    return {**profile_state(port), 'instances': instances, 'qsaEngineAvailable': CURRENT_QSA_PANEL.is_file()}
 
 
 def model_weights_size(target, draft):
@@ -472,7 +489,10 @@ def start(values, *, port=PRIMARY, force=False):
     elif online:
         quiet(port)
     try:
-        required(run(command, env))
+        started = required(run(command, env))
+        if (values.get('qsaBudget') is not None
+                and f'inferd: QSA indexer budget: {values["qsaBudget"]} tokens (override)' not in started.splitlines()):
+            raise RuntimeError('inferd 启动后报告的 QSA 预算与配置不符')
         card = http('/v1/models', port=port)['data'][0]
         if card.get('max_model_len') != values['context'] or card.get('root') != target.name:
             raise RuntimeError('inferd 启动后报告的模型或上下文与配置不符')
@@ -521,7 +541,9 @@ def main(action, port=PRIMARY):
         precision = '8-bit' if env['KV8'] == '1' else 'BF16'
         if precision == 'BF16' and values['kvPrecision'] == '8-bit':
             precision += '（模型要求）'
-        return {'message': f'{target.name} · {base_url(port)}/v1\n{draft}\n'
+        budget = env.get('QSA_INDEXER_BUDGET')
+        qsa = f' · QSA 预算 {int(budget):,} token' if budget else ''
+        return {'message': f'{target.name} · {base_url(port)}/v1\n{draft}{qsa}\n'
                            f'{command[2]} 路 · {int(command[-1]):,} token · KV {command[4]} GiB · {precision}\n'
                            f'单次请求最多 {env["INFERD_IMAGE_MAX_COUNT"]} 张图\n视觉缓存：{vision}'}
     values = validate(json.load(sys.stdin)) if action in {'save', 'apply', 'wait-and-apply', 'force-apply'} else None

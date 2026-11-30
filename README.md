@@ -9,7 +9,9 @@ Inferd Control is an independent SwiftUI menu-bar app for [inferd](https://githu
 - Run multiple checkpoints on separate localhost ports, with independent context, concurrency, decoding and cache settings.
 - Optionally sync the local model list to an existing Zcode provider. Other clients can use the localhost OpenAI-compatible endpoint directly.
 
-## Version 1.1.8
+## Version 1.1.9
+
+On the optional native build, **模型与设置 → 上下文与调度 → QSA 注意力预算** lets a Flash-Next instance use the checkpoint default, 2,048, or 4,096 selected tokens per query. A larger budget reads more of the retrieved history and can increase latency. The driver allocates the buffers at startup, so a change takes effect when the selected instance restarts. **缓存与日志** shows the value reported by the running engine.
 
 The app now prefers inferd 0.5.1 when installed. The 0.4.5 installation remains supported as a fallback.
 On 0.5.1, the app uses inferd's built-in visual cache, displays its activity, and supports the configured byte budget and
@@ -32,7 +34,7 @@ zsh install.sh
 open "$HOME/Applications/Inferd Control.app"
 ```
 
-Use `zsh install.sh` alone for basic monitoring. The optional observer uses a separate binary directory and the official frontend and Metal libraries. The 0.4.5-only scripts `build-prefill.sh` and `install-vision-cache.sh` remain available for existing installations.
+Use `zsh install.sh` alone for basic monitoring. The optional observer installs the native binary to `~/.local/opt/inferd-0.5.1-panel-qsa` and uses the official frontend and Metal libraries. Before restarting that instance, open the app again so it sees the new binary. For command-line launches using this build, `QSA_INDEXER_BUDGET=4096` selects the larger budget. Unset the variable or use `0` to read the checkpoint setting. The 0.4.5-only scripts `build-prefill.sh` and `install-vision-cache.sh` remain available for existing installations.
 
 For existing Qwen profiles, the app explicitly selects the configured KV precision and keeps the 0.4.x numerical policy with inferd's `legacy` preset. The stock v0.5.1 launcher's independent GLM Flash, DeepSeek and Hy4 servers and direct GGUF starts use their own launch options. Use the upstream CLI for those starts.
 
@@ -68,6 +70,8 @@ PYTHONPATH="$HOME/.local/opt/inferd-0.4.5-panel/frontend" \
 ```
 
 To benchmark the patched app on an idle server with the Flash-Next oQ4e preset, run `tools/benchmark_vision.py` under inferd's Python environment. It sends generated screenshots and writes local measurements. Select one or more stages (`single`, `parallel`, `mixed`, `long`) after the output JSON filename.
+
+For QSA, run `tools/verify_qsa_budget.py PORT CHECKPOINT/tokenizer.json RESULT.jsonl --budget 4096` under the inferd Python environment. Use an isolated port while the primary service is idle. With the same checkpoint and settings, repeat at 2,048 and compare the 32K cold responses, 128K retrieval examples, and 32K cached continuations. The test uses generated fixtures, with one pass per case unless you pass `--repeats` for the cold performance rows.
 
 See the [19- and 47-image benchmark](docs/vision-cache-benchmark.md) for the pre-decode comparison and reproduction steps.
 

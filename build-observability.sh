@@ -1,9 +1,9 @@
 #!/bin/zsh
-# 为正式 0.5.1 构建独立的控制台遥测引擎。
+# 为正式 0.5.1 构建独立的控制台遥测与 QSA 设置引擎。
 set -euo pipefail
 src=${0:A:h}
 base="$HOME/.local/opt/inferd-0.5.1"
-dest="$HOME/.local/opt/inferd-0.5.1-panel"
+dest="$HOME/.local/opt/inferd-0.5.1-panel-qsa"
 commit=805da8ea906a5bb72084dbd01a9cbb445e0edf70
 archive=${1:A}
 grep -qx "commit $commit" "$base/build/BUILD-INFO"
@@ -13,6 +13,7 @@ tar -xzf "$archive" -C "$stage" --strip-components=2 \
     "inferd-$commit/engine/src" "inferd-$commit/engine/tools/server.mm" "inferd-$commit/engine/tools/sched_engine.h"
 cd "$stage"
 /usr/bin/patch -p1 < "$src/native-observability-051.patch"
+/usr/bin/patch -p1 < "$src/native-qsa-budget-051.patch"
 mkdir -p build dist/build
 /usr/bin/xcrun clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation \
     -framework IOKit -framework IOSurface tools/server.mm -o dist/build/inferd

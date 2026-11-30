@@ -13,6 +13,7 @@ struct Settings: Codable, Sendable {
     var kvPrecision = "8-bit"
     var snapshots = 8
     var step = 2048
+    var qsaBudget: Int?
     var qa8 = "auto"
     var pf8 = "auto"
     var spillPath = ""
@@ -41,6 +42,7 @@ struct Saved: Decodable {
     let settings: Settings
     let applied: Settings?
     let instances: [InstanceProfile]
+    let qsaEngineAvailable: Bool?
 }
 struct Reply: Decodable { let message: String?; let error: String? }
 struct Models: Decodable { let data: [ModelCard] }
@@ -139,6 +141,7 @@ struct Cache: Decodable {
     let preempted: Int
     let blockTokens: Int
     let snapshots: Int
+    let qsaIndexerBudget: Int?
 }
 
 struct KVSample: Decodable {
@@ -288,6 +291,7 @@ enum ControlConfirmation {
     @Published var busy = true
     @Published var message = ""
     @Published var isError = false
+    @Published private(set) var qsaEngineAvailable = false
     @Published var tab = "监控"
     @Published var confirmation: ControlConfirmation?
     @Published var addingInstance = false
@@ -443,6 +447,7 @@ enum ControlConfirmation {
         instances = saved.instances
         settings = drafts[port] ?? saved.settings
         applied = saved.applied
+        qsaEngineAvailable = saved.qsaEngineAvailable == true
     }
 
     private func changePort(_ port: Int) {
@@ -554,6 +559,7 @@ enum ControlConfirmation {
 
 struct Panel: View {
     @ObservedObject var console: Console
+    @State private var qsaCheckpoint: (model: String, budget: Int?)?
     let tabs = ["监控", "模型与设置", "缓存与日志", "菜单栏"]
 
     private func number(_ n: Double?) -> String {
@@ -854,15 +860,24 @@ struct Panel: View {
     }
 
     var settingsView: some View {
-        let flashNext = console.settings.model.localizedCaseInsensitiveContains("flash-next")
+        let model = console.settings.model
+        let resolvedBudget = qsaCheckpoint?.model == model ? qsaCheckpoint?.budget : nil
+        let defaultBudget = model == "flash-next" ? 2048 : resolvedBudget
+        let flashNext = defaultBudget != nil || model.localizedCaseInsensitiveContains("flash-next")
+        let modelPath = Binding(get: { console.settings.model }, set: { newValue in
+            if newValue != console.settings.model {
+                console.settings.model = newValue
+                console.settings.qsaBudget = nil
+            }
+        })
         return Group {
             box("模型和解码") {
                 HStack {
-                    Button("Flash-Next oQ4e") { console.settings.model = "flash-next" }
-                    Button("Qwen 27B 4-bit") { console.settings.model = "27b" }
-                    Button("Qwen 27B 8-bit") { console.settings.model = "27b-8bit" }
+                    Button("Flash-Next oQ4e") { modelPath.wrappedValue = "flash-next" }
+                    Button("Qwen 27B 4-bit") { modelPath.wrappedValue = "27b" }
+                    Button("Qwen 27B 8-bit") { modelPath.wrappedValue = "27b-8bit" }
                 }.controlSize(.small)
-                pathField("预设或本机模型目录", $console.settings.model)
+                pathField("预设或本机模型目录", modelPath)
                 Picker("投机解码", selection: $console.settings.draftMode) {
                     Text("按模型自动选择").tag("auto"); Text("关闭").tag("off")
                     Text("内置 MTP").tag("mtp"); Text("外置 DFlash").tag("dflash")
@@ -883,6 +898,17 @@ struct Panel: View {
             }
             box("上下文与调度") {
                 integer("每路上下文上限", $console.settings.context)
+                if let defaultBudget {
+                    Picker("QSA 注意力预算", selection: $console.settings.qsaBudget) {
+                        Text("按模型（\(defaultBudget)）").tag(nil as Int?)
+                        Text("2048").tag(Optional(2048))
+                        Text("4096（实验）").tag(Optional(4096))
+                    }.disabled(!console.qsaEngineAvailable)
+                    Text(console.qsaEngineAvailable
+                         ? "决定模型每次从历史里选多少 token。4096 在长上下文里能多看一些历史，可能更慢。重启所选实例后生效。"
+                         : "需先安装支持 QSA 设置的 inferd 0.5.1 引擎。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 integer("同时处理的请求", $console.settings.agents)
                 integer("KV 缓存池（GiB）", $console.settings.kv)
                 Picker("KV 缓存精度", selection: $console.settings.kvPrecision) {
@@ -958,7 +984,23 @@ struct Panel: View {
                     if console.model != nil { console.confirmation = .restart } else { console.command("apply") }
                 }.buttonStyle(.borderedProminent)
             }.disabled(console.busy)
+        }.task(id: model) {
+            let budget = await Task.detached { Self.checkpointQSABudget(model) }.value
+            if !Task.isCancelled { qsaCheckpoint = (model, budget) }
         }
+    }
+
+    nonisolated private static func checkpointQSABudget(_ model: String) -> Int? {
+        guard model.hasPrefix("/") || model.hasPrefix("~/") else { return nil }
+        let path = URL(fileURLWithPath: (model as NSString).expandingTildeInPath)
+            .appending(path: "config.json")
+        guard let data = try? Data(contentsOf: path),
+              let config = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let text = config["text_config"] as? [String: Any] ?? config
+        guard (text["model_type"] as? String)?.hasPrefix("qwen4_exp") == true,
+              text["indexer_compress_ratio"] as? Int == 4,
+              text["indexer_head_dim"] as? Int != nil else { return nil }
+        return text["indexer_budget"] as? Int
     }
 
     var cacheView: some View {
@@ -1008,6 +1050,9 @@ struct Panel: View {
                 LabeledContent("API", value: console.apiAddress).textSelection(.enabled)
                 if let version = console.live?.engineVersion {
                     LabeledContent("引擎版本", value: version)
+                }
+                if console.model != nil, let budget = console.cacheReading.value?.qsaIndexerBudget {
+                    LabeledContent("已应用 QSA 注意力预算", value: "\(budget.formatted()) token")
                 }
                 if let applied = console.applied, console.model != nil {
                     LabeledContent("应用设置", value: "\(applied.agents) 路 · \(applied.kv) GiB KV · 步长 \(applied.step)")

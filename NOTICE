@@ -19,4 +19,6 @@ attributed where it appears. Model weights are not distributed with this reposit
 Inferd Control is an independently maintained companion to inferd.
 The native Prefill and vision frontend patches modify inferd v0.4.5,
 commit 1d4f0acbb4f5b4cc4241843de6652fd2c5d19606.
+The 0.5.1 telemetry and QSA budget patches modify inferd commit
+805da8ea906a5bb72084dbd01a9cbb445e0edf70.
 Upstream project: https://github.com/Incept5-AI/inferd

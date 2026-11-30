@@ -25,7 +25,8 @@ class InstanceTests(unittest.TestCase):
         runner.touch()
         stack.enter_context(patch.multiple(manage, STATE=self.state, SETTINGS=self.settings,
                                            APPLIED=self.applied, PROVIDER=self.provider, RUNNER=runner,
-                                           PREFILL_RUNNER=self.root/'no-prefill-runner'))
+                                           PREFILL_RUNNER=self.root/'no-prefill-runner',
+                                           CURRENT_QSA_PANEL=self.root/'qsa-run.sh'))
         self.running = stack.enter_context(patch.object(manage, 'running', return_value=False))
         self.listening = stack.enter_context(patch.object(manage, 'listening', return_value=False))
         self.read = stack.enter_context(patch.object(manage, 'http'))
@@ -162,6 +163,67 @@ class InstanceTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[1]['KV8'], '0')
         self.assertEqual(manage.profile_state(8301)['applied']['kvPrecision'], 'bf16')
         self.assertEqual(manage.profile_state(8300)['applied']['kvPrecision'], '8-bit')
+
+    def test_qsa_budget_requires_matching_checkpoint_and_engine(self):
+        flash = self.checkpoint('renamed-checkpoint')
+        manage.atomic_json(flash / 'config.json', {'text_config': {
+            'model_type': 'qwen4_exp_text', 'indexer_head_dim': 128, 'indexer_compress_ratio': 4}})
+        dense = self.checkpoint('27b')
+
+        def dry_run(model):
+            return subprocess.CompletedProcess([], 0, f'model     {model}\nengine    ./build/inferd MTP=0\n', '')
+
+        for invalid in (True, '4096', 4096.0, 0, 2049, 8192):
+            with self.assertRaisesRegex(ValueError, 'QSA 注意力预算'):
+                manage.validate({'qsaBudget': invalid})
+
+        override = manage.validate({'model': str(flash), 'qsaBudget': 4096})
+        with patch.object(manage, 'CURRENT_RUNNER', manage.RUNNER), \
+             patch.object(manage, 'run', return_value=dry_run(flash)) as run:
+            with self.assertRaisesRegex(ValueError, '先安装'):
+                manage.startup(override)
+            manage.CURRENT_QSA_PANEL.touch()
+            command, env, _ = manage.startup(override, port=8301)
+            self.assertEqual(command[:2], [manage.CURRENT_QSA_PANEL, 8301])
+            self.assertEqual(env['QSA_INDEXER_BUDGET'], '4096')
+            _, env, _ = manage.startup(override | {'qsaBudget': 2048})
+            self.assertEqual(env['QSA_INDEXER_BUDGET'], '2048')
+            _, env, _ = manage.startup(override | {'qsaBudget': None})
+            self.assertNotIn('QSA_INDEXER_BUDGET', env)
+            run.return_value = dry_run(dense)
+            with self.assertRaisesRegex(ValueError, '仅适用于'):
+                manage.startup(override | {'model': str(dense)})
+
+    def test_qsa_start_checks_native_value_and_keeps_other_ports_unchanged(self):
+        self.add()
+        flash = self.checkpoint('flash')
+        manage.atomic_json(flash / 'config.json', {'model_type': 'qwen4_exp_text',
+                           'indexer_compress_ratio': 4, 'indexer_head_dim': 128})
+        manage.CURRENT_QSA_PANEL.touch()
+        values = manage.validate({'model': str(flash), 'qsaBudget': 4096})
+        preview = subprocess.CompletedProcess([], 0, f'model     {flash}\nengine    ./build/inferd MTP=0\n', '')
+        wrong = subprocess.CompletedProcess([], 0, 'inferd: QSA indexer budget: 2048 tokens (checkpoint)\n', '')
+        right = subprocess.CompletedProcess([], 0, 'inferd: QSA indexer budget: 4096 tokens (override)\n', '')
+        stopped = subprocess.CompletedProcess([], 0, '', '')
+        self.read.side_effect = [{'data': [{'root': flash.name, 'max_model_len': values['context']}]},
+                                 {'online': True, 'native_prefill': True}]
+        with patch.object(manage, 'CURRENT_RUNNER', manage.RUNNER), \
+             patch.object(manage, 'run', side_effect=[preview, wrong, stopped, preview, right]) as run:
+            with self.assertRaisesRegex(RuntimeError, '预算与配置不符'):
+                manage.start(values, port=8301)
+            self.assertEqual(run.call_args.args[0][1:], ['stop', 8301])
+            self.assertIsNone(manage.profile_state(8301)['applied'])
+            manage.start(values, port=8301)
+        self.assertEqual(manage.profile_state(8301)['applied']['qsaBudget'], 4096)
+        self.assertIsNone(manage.profile_state(8300)['settings']['qsaBudget'])
+
+    def test_qsa_setting_does_not_inherit_parent_value(self):
+        with patch.dict(manage.os.environ, {'QSA_INDEXER_BUDGET': '4096'}), \
+             patch.object(manage.subprocess, 'run') as subprocess_run:
+            manage.run(['preview'])
+            self.assertNotIn('QSA_INDEXER_BUDGET', subprocess_run.call_args.kwargs['env'])
+            manage.run(['start'], {'QSA_INDEXER_BUDGET': '2048'})
+            self.assertEqual(subprocess_run.call_args.kwargs['env']['QSA_INDEXER_BUDGET'], '2048')
 
     def test_zcode_port_routes_with_identical_model_ids_and_unrelated_settings(self):
         self.add()
