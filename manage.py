@@ -172,8 +172,8 @@ def validate(user):
     if drafts is not None and (type(drafts) is not int or not 1 <= drafts <= 15):
         raise ValueError('MTP 每轮草稿数须为 1–15，或使用引擎默认值')
     budget = values['qsaBudget']
-    if budget is not None and (type(budget) is not int or budget not in (2048, 4096)):
-        raise ValueError('QSA 注意力预算须为 2048、4096 或按模型')
+    if budget is not None and (type(budget) is not int or budget not in (2048, 4096, 8192)):
+        raise ValueError('QSA 注意力预算须为 2048、4096、8192 或按模型')
     if type(values['persist']) is not bool:
         raise ValueError('SSD 重启恢复选项无效')
     return values
@@ -222,6 +222,12 @@ def spill_directory(values, port):
     return directory if port == PRIMARY else (directory / f'inferd-{port}').resolve()
 
 
+def qsa_budget_limit():
+    if not CURRENT_QSA_PANEL.is_file():
+        return 0
+    return 8192 if (CURRENT_QSA_PANEL.parent / 'build/QSA-BUDGET-8192').is_file() else 4096
+
+
 def startup(values, original=False, *, port=PRIMARY, version=None):
     runner, panel = (LEGACY_RUNNER, LEGACY_PANEL) if version == '0.4.5' else (RUNNER, PREFILL_RUNNER)
     modern = runner == CURRENT_RUNNER
@@ -230,6 +236,8 @@ def startup(values, original=False, *, port=PRIMARY, version=None):
     budget = values.get('qsaBudget')
     if budget is not None and panel != CURRENT_QSA_PANEL:
         raise ValueError('调整 QSA 注意力预算需先安装支持 QSA 设置的 inferd 0.5.1 引擎')
+    if budget is not None and budget > qsa_budget_limit():
+        raise ValueError('请重新编译支持 8192 档的 inferd 引擎后再应用')
     if not runner.is_file():
         raise ValueError('请先按 README 安装 inferd 0.5.1')
     model = values['model']
@@ -433,7 +441,9 @@ def state(port):
         entry = profile_state(number)
         instances.append({'port': number, 'model': entry['settings']['model'],
                           'appliedModel': entry['applied']['model'] if entry['applied'] else None})
-    return {**profile_state(port), 'instances': instances, 'qsaEngineAvailable': CURRENT_QSA_PANEL.is_file()}
+    budget_limit = qsa_budget_limit()
+    return {**profile_state(port), 'instances': instances, 'qsaEngineAvailable': budget_limit > 0,
+            'qsaBudgetLimit': budget_limit}
 
 
 def model_weights_size(target, draft):

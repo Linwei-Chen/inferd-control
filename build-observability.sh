@@ -17,6 +17,7 @@ cd "$stage"
 mkdir -p build dist/build
 /usr/bin/xcrun clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation \
     -framework IOKit -framework IOSurface tools/server.mm -o dist/build/inferd
+touch dist/build/QSA-BUDGET-8192
 for file in "$base"/build/*; do
     [[ ${file:t} == inferd ]] || ln -s "$file" "dist/build/${file:t}"
 done
@@ -26,6 +27,7 @@ done
 cp "$base/run.sh" dist/run.sh
 if [[ -d "$dest" && -L "$dest/build/core.metallib" && "$(readlink "$dest/build/core.metallib")" == "$base/build/core.metallib" ]]; then
     /bin/mv -f "$stage/dist/build/inferd" "$dest/build/inferd"
+    /bin/mv -f "$stage/dist/build/QSA-BUDGET-8192" "$dest/build/QSA-BUDGET-8192"
 else
     [[ ! -e "$dest" ]] || { print -u2 -- "已存在：$dest"; exit 1; }
     /bin/mv "$stage/dist" "$dest"

@@ -30,7 +30,7 @@ int main() {
   const Qwen35Config baseline(flash);
   if (!baseline.qsa || baseline.qsa_topk != 512 || baseline.mtp != 1) return 2;
   const auto bytes = baseline.kv_block_bytes(true);
-  for (auto [value, blocks] : {std::pair{"0", 512}, {"2048", 512}, {"4096", 1024}}) {
+  for (auto [value, blocks] : {std::pair{"0", 512}, {"2048", 512}, {"4096", 1024}, {"8192", 2048}}) {
     setenv("QSA_INDEXER_BUDGET", value, 1);
     const Qwen35Config cfg(flash);
     if (cfg.qsa_topk != blocks || cfg.qsa_dense_end() != (blocks + 1) * 4 - 1 ||
@@ -50,7 +50,7 @@ int main() {
     int status = 0;
     return waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 1;
   };
-  for (const char* invalid : {"", "-1", "2049", "8192", "4096.0", "oops"})
+  for (const char* invalid : {"", "-1", "2049", "8191", "16384", "4096.0", "oops"})
     if (!rejected(flash, invalid)) return 4;
   if (!rejected(dense, "4096") || !rejected(alternate, "4096") ||
       !rejected(flash, "4096", "0") || !rejected(flash, "4096", "1", "1")) return 5;

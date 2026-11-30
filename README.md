@@ -11,7 +11,7 @@ Inferd Control is an independent SwiftUI menu-bar app for [inferd](https://githu
 
 ## Version 1.1.9
 
-On the optional native build, **模型与设置 → 上下文与调度 → QSA 注意力预算** lets a Flash-Next instance use the checkpoint default, 2,048, or 4,096 selected tokens per query. A larger budget reads more of the retrieved history and can increase latency. The driver allocates the buffers at startup, so a change takes effect when the selected instance restarts. **缓存与日志** shows the value reported by the running engine.
+On the optional native build, **模型与设置 → 上下文与调度 → QSA 注意力预算** lets a Flash-Next instance use the checkpoint default (2,048 for the official model), 4,096, or 8,192 selected tokens per query. The experimental presets keep the model's four-token index groups. A larger budget reads more of the retrieved history and can increase latency and temporary GPU memory. The driver allocates the buffers at startup, so a change takes effect when the selected instance restarts. **缓存与日志** shows the value reported by the running engine.
 
 The app now prefers inferd 0.5.1 when installed. The 0.4.5 installation remains supported as a fallback.
 On 0.5.1, the app uses inferd's built-in visual cache, displays its activity, and supports the configured byte budget and
@@ -34,7 +34,7 @@ zsh install.sh
 open "$HOME/Applications/Inferd Control.app"
 ```
 
-Use `zsh install.sh` alone for basic monitoring. The optional observer installs the native binary to `~/.local/opt/inferd-0.5.1-panel-qsa` and uses the official frontend and Metal libraries. Before restarting that instance, open the app again so it sees the new binary. For command-line launches using this build, `QSA_INDEXER_BUDGET=4096` selects the larger budget. Unset the variable or use `0` to read the checkpoint setting. The 0.4.5-only scripts `build-prefill.sh` and `install-vision-cache.sh` remain available for existing installations.
+Use `zsh install.sh` alone for basic monitoring. The optional observer installs the native binary to `~/.local/opt/inferd-0.5.1-panel-qsa` and uses the official frontend and Metal libraries. Rebuild it to enable the 8,192 preset, then reopen the app. For command-line launches using this build, set `QSA_INDEXER_BUDGET` to `2048`, `4096`, or `8192`. Unset the variable or use `0` to read the checkpoint setting. The 0.4.5-only scripts `build-prefill.sh` and `install-vision-cache.sh` remain available for existing installations.
 
 For existing Qwen profiles, the app explicitly selects the configured KV precision and keeps the 0.4.x numerical policy with inferd's `legacy` preset. The stock v0.5.1 launcher's independent GLM Flash, DeepSeek and Hy4 servers and direct GGUF starts use their own launch options. Use the upstream CLI for those starts.
 

@@ -173,7 +173,7 @@ class InstanceTests(unittest.TestCase):
         def dry_run(model):
             return subprocess.CompletedProcess([], 0, f'model     {model}\nengine    ./build/inferd MTP=0\n', '')
 
-        for invalid in (True, '4096', 4096.0, 0, 2049, 8192):
+        for invalid in (True, '4096', 4096.0, 0, 2049, 8191, 16384):
             with self.assertRaisesRegex(ValueError, 'QSA 注意力预算'):
                 manage.validate({'qsaBudget': invalid})
 
@@ -190,6 +190,16 @@ class InstanceTests(unittest.TestCase):
             self.assertEqual(env['QSA_INDEXER_BUDGET'], '2048')
             _, env, _ = manage.startup(override | {'qsaBudget': None})
             self.assertNotIn('QSA_INDEXER_BUDGET', env)
+            self.assertEqual(manage.qsa_budget_limit(), 4096)
+            expanded = override | {'qsaBudget': 8192}
+            with self.assertRaisesRegex(ValueError, '重新编译'):
+                manage.startup(expanded)
+            marker = manage.CURRENT_QSA_PANEL.parent / 'build/QSA-BUDGET-8192'
+            marker.parent.mkdir()
+            marker.touch()
+            self.assertEqual(manage.qsa_budget_limit(), 8192)
+            _, env, _ = manage.startup(expanded)
+            self.assertEqual(env['QSA_INDEXER_BUDGET'], '8192')
             run.return_value = dry_run(dense)
             with self.assertRaisesRegex(ValueError, '仅适用于'):
                 manage.startup(override | {'model': str(dense)})
@@ -200,10 +210,13 @@ class InstanceTests(unittest.TestCase):
         manage.atomic_json(flash / 'config.json', {'model_type': 'qwen4_exp_text',
                            'indexer_compress_ratio': 4, 'indexer_head_dim': 128})
         manage.CURRENT_QSA_PANEL.touch()
-        values = manage.validate({'model': str(flash), 'qsaBudget': 4096})
+        marker = manage.CURRENT_QSA_PANEL.parent / 'build/QSA-BUDGET-8192'
+        marker.parent.mkdir()
+        marker.touch()
+        values = manage.validate({'model': str(flash), 'qsaBudget': 8192})
         preview = subprocess.CompletedProcess([], 0, f'model     {flash}\nengine    ./build/inferd MTP=0\n', '')
         wrong = subprocess.CompletedProcess([], 0, 'inferd: QSA indexer budget: 2048 tokens (checkpoint)\n', '')
-        right = subprocess.CompletedProcess([], 0, 'inferd: QSA indexer budget: 4096 tokens (override)\n', '')
+        right = subprocess.CompletedProcess([], 0, 'inferd: QSA indexer budget: 8192 tokens (override)\n', '')
         stopped = subprocess.CompletedProcess([], 0, '', '')
         self.read.side_effect = [{'data': [{'root': flash.name, 'max_model_len': values['context']}]},
                                  {'online': True, 'native_prefill': True}]
@@ -214,7 +227,7 @@ class InstanceTests(unittest.TestCase):
             self.assertEqual(run.call_args.args[0][1:], ['stop', 8301])
             self.assertIsNone(manage.profile_state(8301)['applied'])
             manage.start(values, port=8301)
-        self.assertEqual(manage.profile_state(8301)['applied']['qsaBudget'], 4096)
+        self.assertEqual(manage.profile_state(8301)['applied']['qsaBudget'], 8192)
         self.assertIsNone(manage.profile_state(8300)['settings']['qsaBudget'])
 
     def test_qsa_setting_does_not_inherit_parent_value(self):

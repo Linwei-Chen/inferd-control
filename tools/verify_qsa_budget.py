@@ -167,7 +167,7 @@ def main():
     parser.add_argument('port', type=int)
     parser.add_argument('tokenizer', type=Path)
     parser.add_argument('output', type=Path)
-    parser.add_argument('--budget', type=int, choices=(2048, 4096))
+    parser.add_argument('--budget', type=int, choices=(2048, 4096, 8192))
     parser.add_argument('--suite', choices=('baseline', 'full', 'direct'), default='full')
     parser.add_argument('--repeats', type=int, choices=range(1, 11), default=1)
     args = parser.parse_args()
@@ -189,7 +189,10 @@ def main():
             return client.batch(prompts, limit, cold=cold)
 
         record('cache_layout', sample)
-        for size in (2047, 2049, 2052, 4095, 4097, 4100, 8192):
+        boundaries = (2047, 2049, 2052, 4095, 4097, 4100, 8192)
+        if args.budget == 8192:
+            boundaries += (8195, 8196, 8197)
+        for size in boundaries:
             name = f'boundary-{size}'
             record(name, check([code_prompt(tokenizer, size, f'p{size}')], 64))
 

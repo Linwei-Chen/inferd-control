@@ -1,10 +1,80 @@
-// 直接用发行版 Metal 内核验证两档入选数量、平分时顺序和缓冲区边界。
+// 用发行版 Metal 内核验证三档选择和 8-bit KV 注意力。
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <numeric>
 #include <vector>
+
+static bool check_attention(id<MTLDevice> device, id<MTLLibrary> library, id<MTLCommandQueue> queue,
+                            id<MTLBuffer> selected, const std::vector<int>& groups, int pos) {
+  constexpr int dim = 256, heads = 12, rows = 1, row = 0, splits = 1;
+  const int pages = pos / 32 + 1;
+  const int slots = pages * 32;
+  std::vector<int8_t> values(slots * dim), keys(slots * dim);
+  for (int i = 0; i < slots; ++i)
+    std::fill_n(values.begin() + i * dim, dim, int8_t(i % 7 + 1));
+  std::vector<uint16_t> query(heads * dim);
+  std::vector<float> scales(slots, 1.0);
+  std::vector<int> table(pages);
+  std::iota(table.begin(), table.end(), 0);
+  auto buffer = [&](const auto& data) {
+    return [device newBufferWithBytes:data.data() length:data.size() * sizeof(data.front())
+                              options:MTLResourceStorageModeShared];
+  };
+  id<MTLBuffer> partials = [device newBufferWithLength:heads * (dim + 2) * sizeof(float)
+                                              options:MTLResourceStorageModeShared];
+  NSError* error = nil;
+  id<MTLFunction> kernel = [library newFunctionWithName:@"qsa_nx_kv8"];
+  if (!kernel) return false;
+  id<MTLComputePipelineState> pipe = [device newComputePipelineStateWithFunction:kernel error:&error];
+  if (!pipe) { NSLog(@"%@", error); return false; }
+  id<MTLCommandBuffer> cb = [queue commandBuffer];
+  id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+  struct {
+    int rows, heads, kv_heads, dim, pages, splits, chunk, proj_stride;
+    float scale;
+    int qtiles, own_splits, slots, window, gated;
+  } geometry{rows, heads, 1, dim, pages, splits, slots, 0, 1.0f, 1, 0, slots, 0, 0};
+  struct { int k, ratio, dense_end; } qsa{int(groups.size()), 4, 0};
+  [enc setComputePipelineState:pipe];
+  [enc setBuffer:buffer(query) offset:0 atIndex:0];
+  [enc setBuffer:buffer(keys) offset:0 atIndex:1];
+  [enc setBuffer:buffer(values) offset:0 atIndex:2];
+  [enc setBuffer:buffer(table) offset:0 atIndex:3];
+  [enc setBytes:&pos length:sizeof pos atIndex:4];
+  [enc setBytes:&row length:sizeof row atIndex:5];
+  [enc setBuffer:partials offset:0 atIndex:6];
+  [enc setBytes:&geometry length:sizeof geometry atIndex:7];
+  [enc setBytes:&row length:sizeof row atIndex:8];
+  id<MTLBuffer> scaleBuffer = buffer(scales);
+  [enc setBuffer:scaleBuffer offset:0 atIndex:9];
+  [enc setBuffer:scaleBuffer offset:0 atIndex:10];
+  [enc setBuffer:selected offset:0 atIndex:11];
+  [enc setBytes:&qsa length:sizeof qsa atIndex:12];
+  [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+  [enc endEncoding];
+  [cb commit];
+  [cb waitUntilCompleted];
+  if (cb.status != MTLCommandBufferStatusCompleted) { NSLog(@"%@", cb.error); return false; }
+  // Q 和 K 都为零。分母是完整入选块与尾块的 token 数，V 按页表读取后的加权和可直接复算。
+  const int tail = (pos + 1) % 4;
+  const int expected_count = 4 * int(groups.size()) + tail;
+  int expected_sum = 0;
+  for (int g : groups)
+    for (int offset = 0; offset < 4; ++offset) expected_sum += values[(g * 4 + offset) * dim];
+  for (int p = pos + 1 - tail; p <= pos; ++p) expected_sum += values[p * dim];
+  const auto* part = static_cast<const float*>(partials.contents);
+  for (int head = 0; head < heads; ++head) {
+    const auto* row_part = part + head * (dim + 2);
+    if (row_part[dim + 1] != expected_count) return false;
+    for (int d = 0; d < dim; ++d)
+      if (!(std::fabs(row_part[d] - expected_sum) < 0.5f)) return false;
+  }
+  return true;
+}
 
 int main(int argc, char** argv) {
   if (argc != 2) return 2;
@@ -13,7 +83,7 @@ int main(int argc, char** argv) {
     NSError* error = nil;
     NSURL* libraryPath = [NSURL fileURLWithPath:[NSString stringWithUTF8String:argv[1]]];
     id<MTLLibrary> library = [device newLibraryWithURL:libraryPath error:&error];
-    id<MTLFunction> kernel = [library newFunctionWithName:@"qsa_select_v2"];
+    id<MTLFunction> kernel = [library newFunctionWithName:@"qsa_select_v8"];
     if (!kernel) { NSLog(@"QSA 内核不可用 %@", error); return 3; }
     id<MTLComputePipelineState> pipe = [device newComputePipelineStateWithFunction:kernel error:&error];
     id<MTLCommandQueue> queue = [device newCommandQueue];
@@ -21,7 +91,7 @@ int main(int argc, char** argv) {
       NSLog(@"不能运行 QSA 内核 %@", error);
       return 4;
     }
-    constexpr int groups = 2048, pos = groups * 4 - 1, row = 0;
+    constexpr int groups = 4096, pos = groups * 4 + 2, row = 0;
     std::vector<float> score(groups);
     std::vector<int> host(groups);
     for (int i = 0; i < groups; ++i) score[i] = 1 + (i * 73) % 263;
@@ -29,7 +99,7 @@ int main(int argc, char** argv) {
     std::stable_sort(host.begin(), host.end(), [&](int a, int b) { return score[a] > score[b]; });
     id<MTLBuffer> scores = [device newBufferWithBytes:score.data() length:groups * sizeof(float)
                                              options:MTLResourceStorageModeShared];
-    for (int k : {512, 1024}) {
+    for (int k : {512, 1024, 2048}) {
       constexpr int sentinel = -1234;
       std::vector<int> initial(k + 8, sentinel);
       id<MTLBuffer> result = [device newBufferWithBytes:initial.data() length:initial.size() * sizeof(int)
@@ -53,7 +123,11 @@ int main(int argc, char** argv) {
       const auto* selected = static_cast<const int*>(result.contents);
       if (!std::equal(expected.begin(), expected.end(), selected) ||
           !std::all_of(selected + k, selected + initial.size(), [](int v) { return v == sentinel; })) return 6;
-      std::printf("QSA 预算 %d，已核对 %d 个 Metal 入选块\n", k * 4, k);
+      if (!check_attention(device, library, queue, result, expected, pos)) {
+        std::fprintf(stderr, "QSA 预算 %d 的注意力输出与 CPU 不符\n", k * 4);
+        return 7;
+      }
+      std::printf("QSA 预算 %d，已核对 %d 个 Metal 入选块及 8-bit KV 注意力\n", k * 4, k);
     }
   }
 }

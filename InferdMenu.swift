@@ -43,6 +43,7 @@ struct Saved: Decodable {
     let applied: Settings?
     let instances: [InstanceProfile]
     let qsaEngineAvailable: Bool?
+    let qsaBudgetLimit: Int?
 }
 struct Reply: Decodable { let message: String?; let error: String? }
 struct Models: Decodable { let data: [ModelCard] }
@@ -291,7 +292,7 @@ enum ControlConfirmation {
     @Published var busy = true
     @Published var message = ""
     @Published var isError = false
-    @Published private(set) var qsaEngineAvailable = false
+    @Published private(set) var qsaBudgetLimit = 0
     @Published var tab = "监控"
     @Published var confirmation: ControlConfirmation?
     @Published var addingInstance = false
@@ -447,7 +448,7 @@ enum ControlConfirmation {
         instances = saved.instances
         settings = drafts[port] ?? saved.settings
         applied = saved.applied
-        qsaEngineAvailable = saved.qsaEngineAvailable == true
+        qsaBudgetLimit = saved.qsaBudgetLimit ?? (saved.qsaEngineAvailable == true ? 4096 : 0)
     }
 
     private func changePort(_ port: Int) {
@@ -899,14 +900,22 @@ struct Panel: View {
             box("上下文与调度") {
                 integer("每路上下文上限", $console.settings.context)
                 if let defaultBudget {
-                    Picker("QSA 注意力预算", selection: $console.settings.qsaBudget) {
+                    let selectedBudget = Binding<Int?>(get: {
+                        let value = console.settings.qsaBudget
+                        return value == defaultBudget ? nil : value
+                    }, set: { console.settings.qsaBudget = $0 })
+                    Picker("QSA 注意力预算", selection: selectedBudget) {
                         Text("按模型（\(defaultBudget)）").tag(nil as Int?)
-                        Text("2048").tag(Optional(2048))
-                        Text("4096（实验）").tag(Optional(4096))
-                    }.disabled(!console.qsaEngineAvailable)
-                    Text(console.qsaEngineAvailable
-                         ? "决定模型每次从历史里选多少 token。4096 在长上下文里能多看一些历史，可能更慢。重启所选实例后生效。"
-                         : "需先安装支持 QSA 设置的 inferd 0.5.1 引擎。")
+                        ForEach([2048, 4096, 8192].filter {
+                            $0 != defaultBudget && ($0 <= console.qsaBudgetLimit || $0 == console.settings.qsaBudget)
+                        }, id: \.self) { budget in
+                            Text(budget == 2048 ? "2048" : "\(budget)（实验）").tag(Optional(budget))
+                                .disabled(budget > console.qsaBudgetLimit)
+                        }
+                    }.disabled(console.qsaBudgetLimit == 0)
+                    Text(console.qsaBudgetLimit >= 8192
+                         ? "每组 4 token。预算越高，长上下文时可读取更多历史。重启所选实例后生效。"
+                         : "重新编译 inferd 引擎即可使用全部 QSA 档位。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 integer("同时处理的请求", $console.settings.agents)
