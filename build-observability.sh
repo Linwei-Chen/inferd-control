@@ -1,19 +1,36 @@
 #!/bin/zsh
-# 为正式 0.5.1 构建独立的控制台遥测与 QSA 设置引擎。
+# 为已安装的正式版本构建同版本的控制台遥测与 QSA 引擎。
 set -euo pipefail
 src=${0:A:h}
-base="$HOME/.local/opt/inferd-0.5.1"
-dest="$HOME/.local/opt/inferd-0.5.1-panel-qsa"
-commit=805da8ea906a5bb72084dbd01a9cbb445e0edf70
 archive=${1:A}
+version=${2:-0.5.1}
+case "$version" in
+    0.5.1)
+        commit=805da8ea906a5bb72084dbd01a9cbb445e0edf70
+        suffix=panel-qsa
+        qsa_patch=native-qsa-budget-051.patch
+        ;;
+    0.5.3)
+        commit=aad79c9bedfa299deb19396948dadccdba6c5739
+        suffix=panel
+        qsa_patch=native-qsa-budget-053.patch
+        ;;
+    *)
+        print -u2 -- "不支持的 inferd 版本：$version"
+        exit 2
+        ;;
+esac
+opt_dir=${INFERD_CONTROL_OPT_DIR:-"$HOME/.local/opt"}
+base="$opt_dir/inferd-$version"
+dest="$base-$suffix"
 grep -qx "commit $commit" "$base/build/BUILD-INFO"
-stage=$(mktemp -d "$HOME/.local/opt/.inferd-panel-051.XXXXXX")
+stage=$(mktemp -d "$opt_dir/.inferd-panel-$version.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 tar -xzf "$archive" -C "$stage" --strip-components=2 \
     "inferd-$commit/engine/src" "inferd-$commit/engine/tools/server.mm" "inferd-$commit/engine/tools/sched_engine.h"
 cd "$stage"
 /usr/bin/patch -p1 < "$src/native-observability-051.patch"
-/usr/bin/patch -p1 < "$src/native-qsa-budget-051.patch"
+/usr/bin/patch -p1 < "$src/$qsa_patch"
 mkdir -p build dist/build
 /usr/bin/xcrun clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation \
     -framework IOKit -framework IOSurface tools/server.mm -o dist/build/inferd

@@ -1,4 +1,4 @@
-"""对已启动的 inferd 0.5.1 控制台实例做低负载集成验收。"""
+"""对隔离端口的 inferd 控制台实例做低负载集成验收。"""
 
 import argparse
 import base64
@@ -13,7 +13,7 @@ from uuid import uuid4
 from PIL import Image
 
 
-def verify(port, exercise_drain, image_limit):
+def verify(port, exercise_drain, image_limit, engine_version='0.5.1'):
     endpoint = f'http://127.0.0.1:{port}'
 
     def call(path, body=None, status=200):
@@ -51,8 +51,12 @@ def verify(port, exercise_drain, image_limit):
     card = read('/v1/models')['data'][0]
     model = card['id']
     first = live()
-    assert first['online'] and first['engine_version'] == '0.5.1', first.get('engine_version')
+    assert first['online'] and first['engine_version'] == engine_version, first.get('engine_version')
     assert first['native_prefill'] and first['supports_images']
+    if engine_version == '0.5.3':
+        requests = read('/v1/requests')
+        assert requests['engine_alive'] and isinstance(requests['requests'], list)
+        assert requests['event_loop_lag_max_s'] >= 0
     with call('/metrics') as response:
         assert b'inferd:' in response.read()
     result = read('/v1/chat/completions', checked(text('Say hello in one word.')))
@@ -122,7 +126,8 @@ def verify(port, exercise_drain, image_limit):
     assert stats['block_tokens'] == 32 and 0 < stats['kv_blocks'] and stats['kv_cached_only'] > 0
     assert 0 < end['prefill_average'] and 0 < end['decode_average']
     assert any(row['prefill_rows'] > 0 and row['ttft'] > 0 for row in end['history'])
-    print(json.dumps({'port': port, 'model': model, 'context': card['max_model_len'],
+    print(json.dumps({'port': port, 'engine_version': engine_version,
+                      'model': model, 'context': card['max_model_len'],
                       'kv_blocks': stats['kv_blocks'], 'prefill_average': end['prefill_average'],
                       'decode_average': end['decode_average'], 'image_miss_s': miss['seconds'],
                       'image_hit_s': hit['seconds'], 'checked_drain': exercise_drain,
@@ -134,5 +139,6 @@ if __name__ == '__main__':
     parser.add_argument('port', type=int)
     parser.add_argument('--exercise-drain', action='store_true', help='会闸住新请求，只在隔离端口使用')
     parser.add_argument('--image-limit', type=int)
+    parser.add_argument('--engine-version', choices=('0.5.1', '0.5.3'), default='0.5.1')
     args = parser.parse_args()
-    verify(args.port, args.exercise_drain, args.image_limit)
+    verify(args.port, args.exercise_drain, args.image_limit, args.engine_version)

@@ -29,7 +29,7 @@ Model loading runs in the background. The panel shows the affected port and elap
 
 On the optional native build, **模型与设置 → 上下文与调度 → QSA 注意力预算** lets a Flash-Next instance use the checkpoint default (2,048 for the official model), 4,096, or 8,192 selected tokens per query. The experimental presets keep the model's four-token index groups. A larger budget reads more of the retrieved history and can increase latency and temporary GPU memory. The driver allocates the buffers at startup, so a change takes effect when the selected instance restarts. **缓存与日志** shows the value reported by the running engine.
 
-The app now prefers inferd 0.5.1 when installed. The 0.4.5 installation remains supported as a fallback.
+Version 1.1.9 introduced the native inferd 0.5.1 integration. The 0.4.5 installation remains supported as a fallback.
 On 0.5.1, the app uses inferd's built-in visual cache, displays its activity, and supports the configured byte budget and
 LRU/FIFO choice. The optional native telemetry build adds live Prefill and periodic KV statistics for the shared Qwen engine.
 
@@ -37,20 +37,20 @@ The default two-line readout uses a narrower, fixed-width menu item. Hold Comman
 
 ## Install
 
-Requires an Apple Silicon Mac, the Swift compiler from Xcode or Command Line Tools, and the upstream **inferd v0.5.1** build for the installed macOS. See the [upstream release](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.1) for macOS versions, assets, checksums, and source-build instructions.
+Requires an Apple Silicon Mac, the Swift compiler from Xcode or Command Line Tools, and the upstream inferd build for the installed macOS. Inferd Control 1.1.15 selects **inferd 0.5.3** when its matching control build is installed. Keep the [0.5.1](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.1) setup for rollback. Stock and patched binaries use the libraries from their own release.
 
-1. Verify and extract the upstream release into `~/.local/opt`. The result should contain `~/.local/opt/inferd-0.5.1/build/BUILD-INFO` and `run.sh`. Keep any existing 0.4.5 installation if you want to roll back.
+1. Verify and extract the [0.5.3 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.3) into `~/.local/opt`. The result should contain `~/.local/opt/inferd-0.5.3/build/BUILD-INFO` and `run.sh`. Use the matching upstream instructions if building on an older macOS.
 2. From that upstream directory, run `zsh install.sh --model 27b` to install its Python environment and model, or run `zsh install.sh` and choose an existing compatible checkpoint. The image processor may also need `torchvision` matching the environment's PyTorch.
 3. From **this repository**, build the app. To show live native Prefill and periodic KV stats, build the optional native observer first.
 
 ```zsh
-curl -fL https://github.com/Incept5-AI/inferd/archive/805da8ea906a5bb72084dbd01a9cbb445e0edf70.tar.gz -o inferd-v0.5.1-source.tar.gz
-zsh build-observability.sh inferd-v0.5.1-source.tar.gz
+curl -fL https://github.com/Incept5-AI/inferd/archive/aad79c9bedfa299deb19396948dadccdba6c5739.tar.gz -o inferd-v0.5.3-source.tar.gz
+zsh build-observability.sh inferd-v0.5.3-source.tar.gz 0.5.3
 zsh install.sh
 open "$HOME/Applications/Inferd Control.app"
 ```
 
-Use `zsh install.sh` alone for basic monitoring. The optional observer installs the native binary to `~/.local/opt/inferd-0.5.1-panel-qsa` and uses the official frontend and Metal libraries. Rebuild it to enable the 8,192 preset, then reopen the app. For command-line launches using this build, set `QSA_INDEXER_BUDGET` to `2048`, `4096`, or `8192`. Unset the variable or use `0` to read the checkpoint setting. The 0.4.5-only scripts `build-prefill.sh` and `install-vision-cache.sh` remain available for existing installations.
+The 0.5.3 observer installs into `~/.local/opt/inferd-0.5.3-panel` and provides native Prefill, periodic KV statistics and the three opt-in QSA budgets. The upstream frontend's `/v1/requests` endpoint reports the request stages. To build the previous observer, supply the 0.5.1 source archive and pass `0.5.1` to the same script. Unset `QSA_INDEXER_BUDGET` or use `0` to use the checkpoint setting. The 0.4.5-only scripts `build-prefill.sh` and `install-vision-cache.sh` remain available for existing installations.
 
 For existing Qwen profiles, the app explicitly selects the configured KV precision and keeps the 0.4.x numerical policy with inferd's `legacy` preset. The stock v0.5.1 launcher's independent GLM Flash, DeepSeek and Hy4 servers and direct GGUF starts use their own launch options. Use the upstream CLI for those starts.
 

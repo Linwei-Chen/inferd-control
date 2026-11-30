@@ -4,13 +4,13 @@ Inferd Control 是 [inferd](https://github.com/Incept5-AI/inferd) 的开源 macO
 
 ## 安装
 
-1. 按 [inferd v0.5.1 发行说明](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.1) 获取与本机 macOS 匹配的版本，核对校验和并解压到 `~/.local/opt/inferd-0.5.1`。
+1. 按 [inferd v0.5.3 发行说明](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.3) 获取与本机 macOS 匹配的版本，核对校验和并解压到 `~/.local/opt/inferd-0.5.3`。
 2. 在 inferd 目录里执行 `zsh install.sh --model 27b`。已有兼容模型时可执行 `zsh install.sh` 安装依赖，再从控制台选模型目录。
-3. 按 [安装命令](README.md#install) 构建控制台，按需编译原生 Prefill 和 KV 遥测，打开 `~/Applications/Inferd Control.app`。0.5.1 自带图片缓存。
+3. 按 [安装命令](README.md#install) 编译 0.5.3 的 Prefill 和 KV 遥测，构建控制台，再打开 `~/Applications/Inferd Control.app`。
 
 控制台默认连接 `http://127.0.0.1:8300/v1`。可以在其他 OpenAI 兼容客户端填入这个地址。支持 Zcode 的可选同步功能，需先创建 ID 为 `inferd-local` 的本地供应商。
 
-控制台优先使用 inferd 0.5.1，找不到时继续使用 0.4.5。0.5.1 的 GLM Flash、DeepSeek、Hy4 专用服务和 GGUF 文件可通过上游命令行启动。
+控制台优先使用已装好配套遥测的 0.5.3，仍支持原来的 0.5.1 和 0.4.5 安装。GLM Flash、DeepSeek、Hy4 专用服务和 GGUF 文件可通过上游命令行启动。
 
 ## 使用
 

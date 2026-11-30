@@ -27,9 +27,11 @@ LEGACY_PANEL = HOME / '.local/opt/inferd-0.4.5-panel/run.sh'
 CURRENT_RUNNER = HOME / '.local/opt/inferd-0.5.1/run.sh'
 CURRENT_PANEL = HOME / '.local/opt/inferd-0.5.1-panel/run.sh'
 CURRENT_QSA_PANEL = HOME / '.local/opt/inferd-0.5.1-panel-qsa/run.sh'
+RUNNER_053 = HOME / '.local/opt/inferd-0.5.3/run.sh'
+PANEL_053 = HOME / '.local/opt/inferd-0.5.3-panel/run.sh'
 RUNNER, PREFILL_RUNNER = ((CURRENT_RUNNER, CURRENT_PANEL) if CURRENT_RUNNER.is_file()
                           else (LEGACY_RUNNER, LEGACY_PANEL))
-LAUNCHER = RUNNER
+LAUNCHER = RUNNER_053 if RUNNER_053.is_file() else RUNNER
 PROVIDER = HOME / '.zcode/v2/provider_config.json'
 PRIMARY = 8300
 FLASH = 'Qwen3.8-Flash-Next-oQ4e-mtp'
@@ -230,10 +232,26 @@ def spill_directory(values, port):
     return directory if port == PRIMARY else (directory / f'inferd-{port}').resolve()
 
 
-def qsa_budget_limit():
-    if not CURRENT_QSA_PANEL.is_file():
+def launch_paths(version=None):
+    """只有新版监控构建已准备好时，才把新版作为界面默认。"""
+    if version == '0.5.3' or (version is None and RUNNER_053.is_file() and PANEL_053.is_file()):
+        return RUNNER_053, PANEL_053, '0.5.3'
+    if version == '0.4.5':
+        return LEGACY_RUNNER, LEGACY_PANEL, '0.4.5'
+    runner, panel = (CURRENT_RUNNER, CURRENT_PANEL) if version == '0.5.1' else (RUNNER, PREFILL_RUNNER)
+    if runner == CURRENT_RUNNER:
+        return runner, CURRENT_QSA_PANEL if CURRENT_QSA_PANEL.is_file() else panel, '0.5.1'
+    return runner, panel, '0.4.5'
+
+
+def qsa_budget_limit(panel=None):
+    if panel is None:
+        _, panel, _ = launch_paths()
+    if not panel.is_file():
         return 0
-    return 8192 if (CURRENT_QSA_PANEL.parent / 'build/QSA-BUDGET-8192').is_file() else 4096
+    if (panel.parent / 'build/QSA-BUDGET-8192').is_file():
+        return 8192
+    return 4096 if panel == CURRENT_QSA_PANEL else 0
 
 
 def flash_checkpoint(model, config):
@@ -242,15 +260,15 @@ def flash_checkpoint(model, config):
 
 
 def startup(values, original=False, *, port=PRIMARY, version=None):
-    runner, panel = (LEGACY_RUNNER, LEGACY_PANEL) if version == '0.4.5' else (RUNNER, PREFILL_RUNNER)
-    modern = runner == CURRENT_RUNNER
-    if modern and CURRENT_QSA_PANEL.is_file():
-        panel = CURRENT_QSA_PANEL
+    runner, panel, engine_version = launch_paths(version)
+    modern = engine_version != '0.4.5'
     budget = values.get('qsaBudget')
-    if budget is not None and panel != CURRENT_QSA_PANEL:
-        raise ValueError('调整 QSA 注意力预算需先安装支持 QSA 设置的 inferd 0.5.1 引擎')
-    if budget is not None and budget > qsa_budget_limit():
-        raise ValueError('请重新编译支持 8192 档的 inferd 引擎后再应用')
+    if budget is not None:
+        limit = qsa_budget_limit(panel)
+        if not limit:
+            raise ValueError('调整 QSA 注意力预算需先安装支持 QSA 设置的 inferd 引擎')
+        if budget > limit:
+            raise ValueError('请重新编译支持 8192 档的 inferd 引擎后再应用')
     if not runner.is_file():
         raise ValueError('请先按 README 安装 inferd 0.5.1')
     model = values['model']
@@ -290,7 +308,7 @@ def startup(values, original=False, *, port=PRIMARY, version=None):
     model_path = Path(next(line[10:].strip() for line in preview.splitlines() if line.startswith('model     ')))
     engine = next(line for line in preview.splitlines() if line.startswith('engine    '))
     if modern and './build/inferd' not in shlex.split(engine):
-        raise ValueError('这个模型使用独立引擎，请用 inferd 0.5.1 的 run.sh 启动')
+        raise ValueError('这个模型使用独立引擎，请用 inferd 的 run.sh 启动')
     env_fields = dict(part.split('=', 1) for part in shlex.split(engine) if part.startswith(('DRAFT=', 'MTP=')))
     model_config = load(model_path / 'config.json', {})
     language = model_config.get('text_config', model_config)
@@ -343,7 +361,7 @@ def startup(values, original=False, *, port=PRIMARY, version=None):
             env['ATTN_IQ'] = '0'
     if budget is not None:
         env['QSA_INDEXER_BUDGET'] = str(budget)
-    env['INFERD_PANEL_ENGINE_VERSION'] = '0.5.1' if modern else '0.4.5'
+    env['INFERD_PANEL_ENGINE_VERSION'] = engine_version
     native_prefill = panel.is_file() and (not original or version is not None or budget is not None)
     env['INFERD_PANEL_PREFILL'] = str(int(native_prefill))
     command = [panel if native_prefill else runner, port, values['agents'], values['step'], values['kv'],
@@ -470,7 +488,7 @@ def state(port):
                           'appliedModel': entry['applied']['model'] if entry['applied'] else None})
     budget_limit = qsa_budget_limit()
     return {**profile_state(port), 'instances': instances, 'qsaEngineAvailable': budget_limit > 0,
-            'qsaBudgetLimit': budget_limit, 'presetAvailable': RUNNER == CURRENT_RUNNER}
+            'qsaBudgetLimit': budget_limit, 'presetAvailable': launch_paths()[2] != '0.4.5'}
 
 
 def model_weights_size(target, draft):
@@ -507,7 +525,7 @@ def start(values, *, port=PRIMARY, force=False):
     command, env, target = startup(values, port=port)
     previous = profile_state(port)['applied']
     online = running(port)
-    prior_monitor = probe('/_inferd_panel/live', port=port) if online and RUNNER == CURRENT_RUNNER else None
+    prior_monitor = probe('/_inferd_panel/live', port=port) if online else None
     restore_version = (prior_monitor.get('engine_version') or '0.4.5') if prior_monitor else None
     if not online and listening(port) and not stale_frontend(port, force=force):
         raise ValueError(f'端口 {port} 已被其他进程占用')

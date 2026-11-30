@@ -1,0 +1,70 @@
+--- a/src/core/config.h
++++ b/src/core/config.h
+@@ -104,6 +104,7 @@
+   X(ANE_A8D, Correctness, Approx, Flag, 0, "", 0, 1, "ANE split: int8 activations for down too (overflows on the laptop)") \
+   X(Q4_NATIVE56, Correctness, Exact, Flag, 0, "", 0, 1, "mixed-width linears: keep native 5/6 bits instead of widening to 8 (both exact)") \
+   X(QSA, Correctness, ModelDefined, Flag, 1, "", 0, 1, "Flash-Next QSA sparse-attention indexer (0: every attention layer dense)") \
++  X(QSA_INDEXER_BUDGET, Correctness, Approx, Int, 0, "", 0, 8192, "Flash-Next QSA token budget (0: checkpoint, 2048/4096/8192: override)") \
+   X(LOAD_CACHE, Ops, None, Atoi, -1, "", -1, 1, "conversion cache for converted loads (LOAD_QUANT): -1 auto (write when the estimated start-up is over LOAD_BUDGET_S; always read a complete entry), 0 never read or write, 1 always write. Bytes from the cache equal a cold conversion (results/loaders-2026-11-28)") \
+   X(LOAD_CACHE_DIR, Ops, None, Str, 0, "", -kBig, kBig, "conversion cache root (default <model dir>/../.inferd-cache: the model's own volume)") \
+   X(LOAD_CACHE_GIB, Ops, None, Num, 128, "", 1, 1 << 20, "conversion cache quota (GiB): least recently used entries of other checkpoints are removed to make room; a write that would not fit, or would leave under 8 GiB free on the volume, is skipped") \
+--- a/src/core/model.h
++++ b/src/core/model.h
+@@ -27,6 +27,7 @@
+   // Cache precision options: part of the SSD tier's manifest (the knobs that change what a cache byte means).
+   bool kv8 = false, kv4 = false, state_bf16 = false;
+   int kv4_rot = 0;
++  int qsa_indexer_budget = 0;  // 0 when sparse selection is inactive
+   bool row_inv = false;  // ROW_INV: decode / verify rows of steps <= its row cap compute what they compute alone
+ };
+
+--- a/src/core/scheduler.h
++++ b/src/core/scheduler.h
+@@ -2016,6 +2016,8 @@
+              mspec.vtop_k, (unsigned long long)stat_spec_sampled_rows, (unsigned long long)stat_spec_host_rows,
+              (unsigned long long)stat_spec_refused);
+     o += b;
++    if (mi.qsa_indexer_budget)
++      o += ",\"qsa_indexer_budget\":" + std::to_string(mi.qsa_indexer_budget);
+     if (spill) {
+       snprintf(b, sizeof b, ",\"ssd\":{\"entries\":%zu,\"gib\":%.2f,\"quota_gib\":%.1f,\"spilled\":%llu,\"restored\":%llu,"
+                "\"spill_s\":%.2f,\"restore_s\":%.2f}", spill->entries.size(), spill->used / 1073741824.0,
+--- a/src/models/qwen35/config.h
++++ b/src/models/qwen35/config.h
+@@ -30,6 +30,14 @@
+       exit(1);
+     }
+     validate();
++    const int budget = (int)knob::strict(KN::QSA_INDEXER_BUDGET);
++    if (budget) {
++      if (budget != 2048 && budget != 4096 && budget != 8192)
++        bad_config("QSA_INDEXER_BUDGET must be 0, 2048, 4096 or 8192");
++      if (!qwen4 || !qsa || qsa_ratio != 4 || knob::on(KN::QSA_DENSE))
++        bad_config("QSA_INDEXER_BUDGET requires Flash-Next with active QSA and 4-token blocks");
++      qsa_topk = budget / qsa_ratio;
++    }
+   }
+   [[noreturn]] static void bad_config(const std::string& what) {
+     fprintf(stderr, "invalid or unsupported config.json: %s\n", what.c_str());
+--- a/src/qwen35.h
++++ b/src/qwen35.h
+@@ -1870,6 +1870,7 @@
+     i.exact_ctx_limited = cfg.qwen4 && !qsa_on;
+     i.spill = !(cfg.qwen4 || cfg.glm);  // see the server's SPILL_DIR check (Gemma enabled 21 Nov: restored turns proven identical)
+     i.kv8 = kv8, i.kv4 = kv4, i.state_bf16 = state_bf16, i.kv4_rot = kv4_rot;
++    i.qsa_indexer_budget = qsa_on && !qsa_dense ? cfg.qsa_topk * cfg.qsa_ratio : 0;
+     i.row_inv = row_inv;
+     return i;
+   }
+--- a/tools/server.mm
++++ b/tools/server.mm
+@@ -108,6 +108,9 @@
+                            n_blocks, max_blocks});
+     Model& m = *model;  // the runtime's view: sizing, the scheduler, the SSD tier, the protocol
+     const core::ModelInfo mi = m.info();
++    if (mi.qsa_indexer_budget)
++      printf("inferd: QSA indexer budget: %d tokens (%s)\n", mi.qsa_indexer_budget,
++             knob::strict(KN::QSA_INDEXER_BUDGET) ? "override" : "checkpoint");
+     // Qwen35-specific until the weight-copy policy (PF8/QA8) becomes the model's memory policy: the PF8/QA8 decisions
+     // below. (The drafters went behind spec::Drafter / TargetTaps in refactor P13.)
+     Qwen35& q = *m.as<Qwen35>();

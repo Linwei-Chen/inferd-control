@@ -177,6 +177,35 @@ class InstanceTests(unittest.TestCase):
             with self.subTest(field=field, value=value), self.assertRaises(ValueError):
                 manage.validate({field: value})
 
+    def test_053_uses_its_own_panel_and_can_restore_051(self):
+        flash = self.checkpoint('flash-new')
+        manage.atomic_json(flash / 'config.json', {'text_config': {
+            'model_type': 'qwen4_exp_text', 'indexer_head_dim': 128, 'indexer_compress_ratio': 4}})
+        upgraded = self.root / 'inferd-053'
+        upgraded.mkdir()
+        runner = upgraded / 'run.sh'
+        runner.touch()
+        panel = upgraded / 'panel' / 'run.sh'
+        panel.parent.mkdir()
+        preview = subprocess.CompletedProcess([], 0, f'model     {flash}\nengine    ./build/inferd MTP=1\n', '')
+        values = manage.validate({'model': str(flash), 'qsaBudget': 8192})
+        with patch.multiple(manage, CURRENT_RUNNER=manage.RUNNER, RUNNER_053=runner, PANEL_053=panel), \
+             patch.object(manage, 'run', return_value=preview):
+            self.assertEqual(manage.launch_paths()[2], '0.5.1')
+            panel.touch()
+            with self.assertRaisesRegex(ValueError, '支持 QSA'):
+                manage.startup(values)
+            marker = panel.parent / 'build' / 'QSA-BUDGET-8192'
+            marker.parent.mkdir()
+            marker.touch()
+            command, env, _ = manage.startup(values)
+            self.assertEqual(command[0], panel)
+            self.assertEqual(env['QSA_INDEXER_BUDGET'], '8192')
+            self.assertEqual(env['INFERD_PANEL_ENGINE_VERSION'], '0.5.3')
+            command, env, _ = manage.startup(values | {'qsaBudget': None}, original=True, version='0.5.1')
+            self.assertEqual(command[0], manage.CURRENT_RUNNER)
+            self.assertEqual(env['INFERD_PANEL_ENGINE_VERSION'], '0.5.1')
+
     def test_apply_records_kv_precision_only_for_selected_port(self):
         self.add()
         target = self.checkpoint('dense')
