@@ -599,6 +599,7 @@ struct ControlOperation {
 struct Panel: View {
     @ObservedObject var console: Console
     @State private var qsaCheckpoint: (model: String, budget: Int?)?
+    private static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "未知"
     let tabs = ["监控", "模型与设置", "缓存与日志", "菜单栏"]
 
     private func number(_ n: Double?) -> String {
@@ -735,6 +736,8 @@ struct Panel: View {
         let phase = console.operation?.port == console.selectedPort ? console.operation?.status : nil
         let model = console.model?.root
             ?? (phase == "加载中" ? (console.settings.model as NSString).lastPathComponent : "当前未加载模型")
+        let backend = console.live?.engineVersion.map { "后端 inferd \($0)" }
+            ?? (console.model == nil ? "后端离线" : "后端版本未上报")
         let color: Color = phase != nil ? .blue : (console.model == nil ? .secondary : .green)
         return HStack(alignment: .top, spacing: 12) {
             Image(systemName: "gauge.with.dots.needle.50percent")
@@ -744,6 +747,8 @@ struct Panel: View {
                 Text("inferd 控制台").font(.headline)
                 Text(model).font(.callout).foregroundStyle(.secondary)
                     .lineLimit(2).textSelection(.enabled)
+                Text("控制台 \(Self.version) · \(backend)")
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             }
             Spacer(minLength: 3)
             if console.busy { ProgressView().controlSize(.small) }
@@ -1242,7 +1247,8 @@ private struct StatusReadout: View, Equatable {
                 button.toolTip = order.isEmpty ? "inferd 控制台" : "inferd · \(order) · tok/s"
                 button.setAccessibilityValue(readout.accessibilityValue)
             }
-        popover.behavior = .transient
+        // 由同一个按钮处理开关。transient 可能先收起，再由按钮事件重新打开。
+        popover.behavior = .applicationDefined
         popover.delegate = self
         popover.contentSize = NSSize(width: 480, height: 600)
         popover.contentViewController = NSHostingController(rootView: Panel(console: console))

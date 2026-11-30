@@ -9,6 +9,10 @@ Inferd Control is an independent SwiftUI menu-bar app for [inferd](https://githu
 - Run multiple checkpoints on separate localhost ports, with independent context, concurrency, decoding and cache settings.
 - Optionally sync the local model list to an existing Zcode provider. Other clients can use the localhost OpenAI-compatible endpoint directly.
 
+## Version 1.1.12
+
+The panel header shows the control app version and the inferd version reported by the selected instance. Click the menu-bar item to open the panel, then click the same item again to close it. Clicking outside also closes it.
+
 ## Version 1.1.10
 
 Model loading runs in the background. The panel shows the affected port and elapsed time, and you can keep monitoring or switch to another instance while the operation runs.
