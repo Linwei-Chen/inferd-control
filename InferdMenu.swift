@@ -924,18 +924,68 @@ struct Panel: View {
         }
     }
 
-    func scheduleOptions(flashNext: Bool) -> some View {
+    var kvPrecisionOption: some View {
+        Picker("KV 缓存精度", selection: $console.settings.kvPrecision) {
+            Text("8-bit（默认）").tag("8-bit")
+            Text("BF16（16-bit）").tag("bf16")
+        }
+    }
+
+    func prefillPrecisionOptions(automatic: String) -> some View {
+        Group {
+            Picker("INT8 激活预填充（QA8）", selection: $console.settings.qa8) {
+                Text(automatic).tag("auto")
+                Text("开").tag("on")
+                Text("关").tag("off")
+            }
+            Picker("量化 Prompt GEMM（PF8）", selection: $console.settings.pf8) {
+                Text(automatic).tag("auto")
+                Text("开").tag("on")
+                Text("关").tag("off")
+            }
+        }
+    }
+
+    func presetOptions(flashNext: Bool) -> some View {
         let defaultPreset = flashNext ? "exact" : "legacy"
-        let flashExact = flashNext && (console.settings.preset ?? defaultPreset) == "exact"
-        let steps = Set([1024, 2048, 4096, 8192, console.settings.prefillStep ?? 8192]).sorted()
-        let priorities = Set([0, 1, 2, 4, 8, 16, 32, 64, console.settings.prefillPrio ?? 0]).sorted()
-        return Group {
+        let preset = console.settings.preset ?? defaultPreset
+        let legacy = preset == "legacy"
+        let kv8 = console.settings.kvPrecision == "8-bit"
+        let queryPrecision = preset == "exact" || !kv8 ? "关" : "按预设开，适用时使用"
+        return box("推理预设与精度") {
             Picker("推理预设", selection: $console.settings.preset) {
                 Text("按模型（\(defaultPreset)）").tag(nil as String?)
                 ForEach(["exact", "fast", "legacy"], id: \.self) { preset in
                     Text(preset).tag(Optional(preset))
                 }
             }
+            if console.model != nil, let applied = console.applied?.preset {
+                LabeledContent("运行中已应用的预设", value: applied).foregroundStyle(.secondary)
+            }
+            kvPrecisionOption
+            Text("KV 精度单独设置。选 exact 时也可以保留 8-bit KV。")
+                .font(.caption).foregroundStyle(.secondary)
+            LabeledContent("注意力查询 INT8（ATTN_IQ）", value: queryPrecision)
+            LabeledContent("INT8 中间激活（W4A8）", value: legacy ? "按预设开，适用时使用" : "关")
+            prefillPrecisionOptions(automatic: legacy && !flashNext ? "自动（引擎判断）" : "自动（关闭）")
+            LabeledContent("专家预填充 INT8（MOE_QA8）", value: legacy ? "按预设开，需 QA8 生效" : "关")
+            if flashNext {
+                LabeledContent("注意力概率（FN_ATTN_P16）", value: legacy ? "BF16" : "高低位分开计算")
+                LabeledContent("读入时的专家打分（FN_ROUTER_BF16）", value: legacy ? "适用时 BF16" : "FP32")
+            }
+            if legacy {
+                LabeledContent("神经网络引擎分担 FFN（ANE_UNITS）", value: "按机型和模型")
+            }
+            Text("QA8 和 PF8 需要 W4A8 及对应内核支持。面板按所选预设显示默认值，保存后在实例重启时应用。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    func scheduleOptions(flashNext: Bool) -> some View {
+        let flashExact = flashNext && (console.settings.preset ?? "exact") == "exact"
+        let steps = Set([1024, 2048, 4096, 8192, console.settings.prefillStep ?? 8192]).sorted()
+        let priorities = Set([0, 1, 2, 4, 8, 16, 32, 64, console.settings.prefillPrio ?? 0]).sorted()
+        return Group {
             Picker("纯读入步长（token）", selection: $console.settings.prefillStep) {
                 Text(flashExact ? "按预设（8,192）" : "跟随基础步长").tag(nil as Int?)
                 ForEach(steps, id: \.self) { step in Text(step.formatted()).tag(Optional(step)) }
@@ -991,6 +1041,9 @@ struct Panel: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
+            if console.presetAvailable {
+                presetOptions(flashNext: flashNext)
+            }
             box("上下文与调度") {
                 integer("每路上下文上限", $console.settings.context)
                 if let defaultBudget {
@@ -1014,12 +1067,11 @@ struct Panel: View {
                 }
                 integer("同时处理的请求", $console.settings.agents)
                 integer("KV 缓存池（GiB）", $console.settings.kv)
-                Picker("KV 缓存精度", selection: $console.settings.kvPrecision) {
-                    Text("8-bit（默认）").tag("8-bit")
-                    Text("BF16（16-bit）").tag("bf16")
+                if !console.presetAvailable {
+                    kvPrecisionOption
+                    Text("同样的缓存池，8-bit 能保留更多上下文。应用并重启所选实例后生效。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-                Text("同样的缓存池，8-bit 能保留更多上下文。应用并重启所选实例后生效。")
-                    .font(.caption).foregroundStyle(.secondary)
                 if console.instances.count > 1 {
                     Text("各实例有独立缓存池，同时运行时共享同一台 Mac 的内存和 GPU。")
                         .font(.caption).foregroundStyle(.secondary)
@@ -1042,12 +1094,9 @@ struct Panel: View {
                 Text("默认 256 MiB，0 关闭。应用并重启后生效。")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            box("读入与 SSD 缓存") {
-                Picker("INT8 激活预填充（QA8）", selection: $console.settings.qa8) {
-                    Text("自动").tag("auto"); Text("开").tag("on"); Text("关").tag("off")
-                }
-                Picker("量化 Prompt GEMM（PF8）", selection: $console.settings.pf8) {
-                    Text("自动").tag("auto"); Text("开").tag("on"); Text("关").tag("off")
+            box(console.presetAvailable ? "SSD 缓存" : "读入与 SSD 缓存") {
+                if !console.presetAvailable {
+                    prefillPrecisionOptions(automatic: "自动")
                 }
                 pathField("SSD 缓存目录，留空即关", $console.settings.spillPath)
                 if !console.settings.spillPath.isEmpty {

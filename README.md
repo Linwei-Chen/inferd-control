@@ -9,6 +9,10 @@ Inferd Control is an independent SwiftUI menu-bar app for [inferd](https://githu
 - Run multiple checkpoints on separate localhost ports, with independent context, concurrency, decoding and cache settings.
 - Optionally sync the local model list to an existing Zcode provider. Other clients can use the localhost OpenAI-compatible endpoint directly.
 
+## Version 1.1.14
+
+Open **模型与设置 → 推理预设与精度** to see what `exact`, `fast` and `legacy` select. The card shows the preset defaults for attention queries, INT8 activations, expert Prefill and Flash-Next's attention and router precision. KV precision, QA8 and PF8 are editable here. The running preset is shown separately from the current selection. Kernel use can depend on the checkpoint, hardware and batch size. Scheduling stays under **上下文与调度**.
+
 ## Version 1.1.13
 
 On inferd 0.5.1, **模型与设置 → 上下文与调度** exposes the numerical preset, Prefill-only step, and mixed-load Prefill expansion threshold. The Flash-Next defaults are `exact`, 8-bit KV, a 2,048-token base step, an 8,192-token Prefill-only step and `PREFILL_PRIO=0`. With this threshold, a new prompt shares the base step with requests already decoding. The standard checkpoint supplies its 2,048-token QSA budget and the engine defaults to three MTP drafts. Explicit stored step, KV precision, and QSA overrides are still respected on the next launch.
