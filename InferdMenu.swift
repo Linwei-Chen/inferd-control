@@ -52,6 +52,8 @@ struct ModelCard: Decodable {
     let maxModelLen: Int?
 }
 struct Live: Decodable {
+    let online: Bool?
+    let engineVersion: String?
     let decode: Double
     let nativePrefill: Bool?
     let prefillRate: Double?
@@ -61,6 +63,7 @@ struct Live: Decodable {
     let decodeActive: Bool?
     let activeHttp: Int
     let draining: Bool
+    let kvSample: KVSample?
     let visionCache: VisionCache?
     let visionActivity: VisionActivity?
     let requests: [LiveRequest]
@@ -136,6 +139,31 @@ struct Cache: Decodable {
     let preempted: Int
     let blockTokens: Int
     let snapshots: Int
+}
+
+struct KVSample: Decodable {
+    let capturedAtMs: Double
+    let stats: Cache
+
+    var capturedAt: Date { Date(timeIntervalSince1970: capturedAtMs / 1000) }
+}
+
+struct CacheReading {
+    private(set) var value: Cache?
+    private(set) var updatedAt: Date?
+    private(set) var delayed = false
+
+    func stale(after seconds: TimeInterval) -> Bool {
+        delayed || (updatedAt.map { Date().timeIntervalSince($0) > seconds } ?? false)
+    }
+
+    mutating func record(_ next: Cache?, at time: Date = .now) {
+        delayed = next == nil
+        if let next {
+            value = next
+            updatedAt = time
+        }
+    }
 }
 
 enum SpeedPhase: String, CaseIterable {
@@ -256,7 +284,7 @@ enum ControlConfirmation {
     @Published var applied: Settings?
     @Published var model: ModelCard?
     @Published var live: Live?
-    @Published var cache: Cache?
+    @Published private(set) var cacheReading = CacheReading()
     @Published var busy = true
     @Published var message = ""
     @Published var isError = false
@@ -268,6 +296,7 @@ enum ControlConfirmation {
         didSet { appearance.save() }
     }
     private var loop: Task<Void, Never>?
+    private var cacheLoop: Task<Void, Never>?
     private var selectionVersion = 0
     private var drafts: [Int: Settings] = [:]
     private let portPreference = "inferd.selectedPort"
@@ -281,6 +310,12 @@ enum ControlConfirmation {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 2
         configuration.timeoutIntervalForResource = 3
+        return URLSession(configuration: configuration)
+    }()
+    private let cacheClient: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 30
+        configuration.timeoutIntervalForResource = 32
         return URLSession(configuration: configuration)
     }()
 
@@ -298,6 +333,7 @@ enum ControlConfirmation {
                 message = error.localizedDescription
                 isError = true
             }
+            if cacheLoop == nil { restartCachePolling() }
             await refresh(full: true)
             busy = false
             var count = 0
@@ -309,13 +345,30 @@ enum ControlConfirmation {
         }
     }
 
-    private func fetch<T: Decodable>(_ path: String, port: Int, as: T.Type) async -> T? {
+    private func fetch<T: Decodable>(_ path: String, port: Int, as: T.Type, using session: URLSession? = nil) async -> T? {
         let url = base(port).appending(path: path)
-        guard let (data, response) = try? await client.data(from: url),
+        guard let (data, response) = try? await (session ?? client).data(from: url),
               (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         return try? decoder.decode(T.self, from: data)
+    }
+
+    private func restartCachePolling() {
+        cacheLoop?.cancel()
+        cacheReading = CacheReading()
+        let port = selectedPort
+        cacheLoop = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                if live?.kvSample == nil {
+                    let cache = await fetch("/v1/cache", port: port, as: Cache.self, using: cacheClient)
+                    guard !Task.isCancelled else { return }
+                    if live?.kvSample == nil { cacheReading.record(cache) }
+                }
+                try? await Task.sleep(for: .seconds(3))
+            }
+        }
     }
 
     private func otherOnlinePorts(_ ports: [Int]) async -> Set<Int> {
@@ -343,16 +396,23 @@ enum ControlConfirmation {
         if full {
             async let models = fetch("/v1/models", port: port, as: Models.self)
             async let health = fetch("/health", port: port, as: Health.self)
-            async let cacheState = fetch("/v1/cache", port: port, as: Cache.self)
             async let others = otherOnlinePorts(instances.map(\.port).filter { $0 != port })
-            let (modelList, isHealthy, localCache, siblingPorts) = await (models, health, cacheState, others)
+            let (modelList, isHealthy, siblingPorts) = await (models, health, others)
             guard version == selectionVersion else { return }
             model = isHealthy?.ok == true ? modelList?.data.first(where: { $0.ownedBy == "inferd" }) : nil
-            cache = model == nil ? nil : localCache
             onlinePorts = model == nil ? siblingPorts : siblingPorts.union([port])
         }
         let value = await current
-        if version == selectionVersion { live = value }
+        if version == selectionVersion {
+            live = value
+            if let sample = value?.kvSample, cacheReading.updatedAt != sample.capturedAt {
+                cacheReading.record(sample.stats, at: sample.capturedAt)
+            }
+        }
+    }
+
+    var cacheStatsStale: Bool {
+        cacheReading.stale(after: live?.kvSample == nil ? 12 : 6)
     }
 
     private func helper(_ action: String, port: Int, input: Settings? = nil) async throws -> Data {
@@ -391,7 +451,7 @@ enum ControlConfirmation {
         UserDefaults.standard.set(port, forKey: portPreference)
         model = nil
         live = nil
-        cache = nil
+        restartCachePolling()
         applied = nil
     }
 
@@ -441,6 +501,9 @@ enum ControlConfirmation {
                 message = result.error ?? result.message ?? "已完成"
                 isError = result.error != nil
                 guard !isError else { return }
+                if port == selectedPort && (applying || action == "stop" || action == "force-stop") {
+                    restartCachePolling()
+                }
                 if action == "add" {
                     drafts[selectedPort] = settings
                     changePort(port)
@@ -650,7 +713,15 @@ struct Panel: View {
                     Text("平均 \(number(console.live?.prefillAverage)) tok/s").font(.caption2).foregroundStyle(.secondary)
                 }
             }
-            LabeledContent("\(console.cache?.running ?? console.live?.activeHttp ?? 0) 运行 · \(console.cache?.waiting ?? 0) 排队",
+            let cache = console.cacheStatsStale ? nil : console.cacheReading.value
+            let requestCount = if let cache {
+                "\(cache.running) 运行 · \(cache.waiting) 排队"
+            } else if let count = console.live?.activeHttp {
+                "\(count) 个请求处理中"
+            } else {
+                "暂无请求统计"
+            }
+            LabeledContent(requestCount,
                            value: "\(console.model?.maxModelLen?.formatted() ?? "—") token / 路")
                 .font(.caption.monospacedDigit())
             if console.model != nil && console.live == nil {
@@ -893,14 +964,27 @@ struct Panel: View {
     var cacheView: some View {
         Group {
             box("内存 KV 缓存") {
-                if let c = console.cache {
+                let reading = console.cacheReading
+                if console.model == nil && console.live?.online != true {
+                    Text("等待推理服务就绪").foregroundStyle(.secondary)
+                } else if let c = reading.value {
                     ProgressView(value: Double(min(c.kvRunning + c.kvCachedOnly, c.kvBlocks)), total: Double(max(1, c.kvBlocks)))
                         .frame(maxWidth: .infinity)
                     LabeledContent("总容量", value: "\((c.kvBlocks * c.blockTokens).formatted()) token")
                     LabeledContent("活动 KV", value: "\((c.kvRunning * c.blockTokens).formatted()) token")
                     LabeledContent("可复用前缀", value: "\((c.kvCachedOnly * c.blockTokens).formatted()) token")
                     LabeledContent("快照 · 抢占", value: "\(c.snapshots) · \(c.preempted)")
-                } else { Text("服务就绪后显示缓存用量").foregroundStyle(.secondary) }
+                    if console.cacheStatsStale, let time = reading.updatedAt {
+                        Text("统计刷新暂缓 · 上次更新 \(time.formatted(date: .omitted, time: .standard))")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                } else {
+                    if let configured = console.applied?.kv, configured > 0 {
+                        LabeledContent("已配置 KV 容量", value: "\(configured) GiB")
+                    }
+                    Text(reading.delayed ? "暂未取得 KV 缓存统计，稍后自动重试" : "正在读取 KV 缓存统计…")
+                        .foregroundStyle(.secondary)
+                }
             }
             box("视觉缓存") {
                 if let v = console.live?.visionCache {
@@ -922,6 +1006,9 @@ struct Panel: View {
             }
             box("当前服务") {
                 LabeledContent("API", value: console.apiAddress).textSelection(.enabled)
+                if let version = console.live?.engineVersion {
+                    LabeledContent("引擎版本", value: version)
+                }
                 if let applied = console.applied, console.model != nil {
                     LabeledContent("应用设置", value: "\(applied.agents) 路 · \(applied.kv) GiB KV · 步长 \(applied.step)")
                     LabeledContent("已应用 KV 精度", value: applied.kvPrecision == "bf16" ? "BF16" : "8-bit")

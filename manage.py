@@ -22,8 +22,12 @@ ROOT = Path(__file__).resolve().parent
 HOME = Path.home()
 STATE = HOME / 'Library/Application Support/InferdMenu'
 SETTINGS, APPLIED = STATE / 'settings.json', STATE / 'applied.json'
-RUNNER = HOME / '.local/opt/inferd-0.4.5/run.sh'
-PREFILL_RUNNER = HOME / '.local/opt/inferd-0.4.5-panel/run.sh'
+LEGACY_RUNNER = HOME / '.local/opt/inferd-0.4.5/run.sh'
+LEGACY_PANEL = HOME / '.local/opt/inferd-0.4.5-panel/run.sh'
+CURRENT_RUNNER = HOME / '.local/opt/inferd-0.5.1/run.sh'
+CURRENT_PANEL = HOME / '.local/opt/inferd-0.5.1-panel/run.sh'
+RUNNER, PREFILL_RUNNER = ((CURRENT_RUNNER, CURRENT_PANEL) if CURRENT_RUNNER.is_file()
+                          else (LEGACY_RUNNER, LEGACY_PANEL))
 LAUNCHER = RUNNER
 PROVIDER = HOME / '.zcode/v2/provider_config.json'
 PRIMARY = 8300
@@ -186,7 +190,7 @@ def request_defaults(values):
 
 
 def validate_flash_experts(model_path, config):
-    # inferd 0.4.5 的 load_moe 只支持 4/8-bit，组大小须为 64 的倍数。
+    # 当前 Flash-Next 专家内核采用 4/8-bit 和 64 的倍数组大小。
     quantization = config.get('quantization') or config.get('quantization_config') or {}
     index = load(model_path / 'model.safetensors.index.json', {})
     for name in index.get('weight_map', {}):
@@ -198,9 +202,9 @@ def validate_flash_experts(model_path, config):
         bits = layer.get('bits', quantization.get('bits'))
         group = layer.get('group_size', quantization.get('group_size'))
         if isinstance(bits, int) and bits not in (4, 8):
-            raise ValueError(f'这份模型的专家权重是 {bits}-bit。inferd 0.4.5 的 Flash-Next 专家层仅支持 4-bit 和 8-bit。')
+            raise ValueError(f'这份模型的专家权重是 {bits}-bit。Flash-Next 专家层仅支持 4-bit 和 8-bit。')
         if isinstance(group, int) and (group < 64 or group % 64):
-            raise ValueError(f'这份模型的专家量化组为 {group}。inferd 0.4.5 要求它是 64 的倍数。')
+            raise ValueError(f'这份模型的专家量化组为 {group}。inferd 要求它是 64 的倍数。')
 
 
 def spill_directory(values, port):
@@ -212,16 +216,24 @@ def spill_directory(values, port):
     return directory if port == PRIMARY else (directory / f'inferd-{port}').resolve()
 
 
-def startup(values, original=False, *, port=PRIMARY):
-    if not RUNNER.is_file():
-        raise ValueError('请先按 README 安装 inferd 0.4.5')
+def startup(values, original=False, *, port=PRIMARY, version=None):
+    runner, panel = (LEGACY_RUNNER, LEGACY_PANEL) if version == '0.4.5' else (RUNNER, PREFILL_RUNNER)
+    modern = runner == CURRENT_RUNNER
+    if not runner.is_file():
+        raise ValueError('请先按 README 安装 inferd 0.5.1')
     model = values['model']
     if model not in {'flash-next', '27b', '27b-8bit'}:
         model = str(Path(model).expanduser().resolve())
         if not (Path(model) / 'config.json').is_file():
             raise ValueError('模型目录缺少 config.json')
     draft = values['draftMode']
-    options = [LAUNCHER, 'start', '--model', model, '--port', port, '--spill', 'off', '--dry-run']
+    options = [runner, 'start', '--model', model, '--port', port, '--spill', 'off', '--dry-run']
+    preview_env = None
+    if modern:
+        options += ['--agents', values['agents'], '--context', values['context'],
+                    '--kv', values['kv'], '--snapshots', values['snapshots']]
+        preview_env = {'INFERD_PRESET': 'legacy', 'KV8': str(int(values['kvPrecision'] == '8-bit')),
+                       'PREFILL_STEP': str(values['step'])}
     if draft == 'off' or draft == 'mtp':
         options += ['--draft', 'none']
     if draft == 'dflash':
@@ -229,12 +241,14 @@ def startup(values, original=False, *, port=PRIMARY):
         if not (path / 'config.json').is_file():
             raise ValueError('请选择完整的 DFlash 草稿权重目录')
         options += ['--draft', str(path)]
-    result = run(options, timeout=30)
+    result = run(options, preview_env, timeout=30) if modern else run(options, timeout=30)
     preview = required(result)
     if 'warning (dry run)' in result.stderr:
         raise ValueError(result.stderr.strip())
     model_path = Path(next(line[10:].strip() for line in preview.splitlines() if line.startswith('model     ')))
     engine = next(line for line in preview.splitlines() if line.startswith('engine    '))
+    if modern and './build/inferd' not in shlex.split(engine):
+        raise ValueError('这个模型使用独立引擎，请用 inferd 0.5.1 的 run.sh 启动')
     env_fields = dict(part.split('=', 1) for part in shlex.split(engine) if part.startswith(('DRAFT=', 'MTP=')))
     model_config = load(model_path / 'config.json', {})
     language = model_config.get('text_config', model_config)
@@ -244,13 +258,13 @@ def startup(values, original=False, *, port=PRIMARY):
     if draft == 'mtp':
         if not str(language.get('model_type', '')).startswith('qwen4_exp'):
             if not original:
-                raise ValueError('inferd 0.4.5 对这类模型不加载内置 MTP。Qwen 27B 可选外置 DFlash2 或关闭投机。')
+                raise ValueError('inferd 对这类模型不加载内置 MTP。Qwen 27B 可选外置 DFlash2 或关闭投机。')
             # 较早的控制台可保存这个无效选项。恢复时按实际旧路径关闭投机。
             draft = 'off'
         elif not language.get('mtp_num_hidden_layers'):
             raise ValueError('这份权重没有可识别的 MTP 头')
     if draft == 'dflash' and is_flash:
-        raise ValueError('已安装的 inferd 0.4.5 的 Flash-Next 路径使用 MTP')
+        raise ValueError('inferd 的 Flash-Next 路径使用 MTP')
     if is_flash and values['spillPath']:
         raise ValueError('Flash-Next 的 inferd 路径没有 SSD 前缀恢复')
     max_context = language.get('max_position_embeddings')
@@ -274,9 +288,13 @@ def startup(values, original=False, *, port=PRIMARY):
             env[field.upper()] = str(int(values[field] == 'on'))
     if env['MTP'] == '1' and values.get('mtpDrafts') is not None:
         env['MTP_K'] = str(values['mtpDrafts'])
-    native_prefill = not original and PREFILL_RUNNER.is_file()
+    if modern:
+        env['INFERD_PRESET'] = 'legacy'
+        env['PREFILL_STEP'] = str(values['step'])
+    env['INFERD_PANEL_ENGINE_VERSION'] = '0.5.1' if modern else '0.4.5'
+    native_prefill = panel.is_file() and (not original or version is not None)
     env['INFERD_PANEL_PREFILL'] = str(int(native_prefill))
-    command = [PREFILL_RUNNER if native_prefill else RUNNER, port, values['agents'], values['step'], values['kv'],
+    command = [panel if native_prefill else runner, port, values['agents'], values['step'], values['kv'],
                values['snapshots'], values['context']]
     return command, env, model_path
 
@@ -435,6 +453,8 @@ def start(values, *, port=PRIMARY, force=False):
     command, env, target = startup(values, port=port)
     previous = profile_state(port)['applied']
     online = running(port)
+    prior_monitor = probe('/_inferd_panel/live', port=port) if online and RUNNER == CURRENT_RUNNER else None
+    restore_version = (prior_monitor.get('engine_version') or '0.4.5') if prior_monitor else None
     if not online and listening(port) and not stale_frontend(port, force=force):
         raise ValueError(f'端口 {port} 已被其他进程占用')
     start_memory_check(target, env, values, port, previous if online else None)
@@ -459,7 +479,7 @@ def start(values, *, port=PRIMARY, force=False):
         monitor = http('/_inferd_panel/live', port=port)
         if not monitor['online'] or (env['INFERD_PANEL_PREFILL'] == '1' and not monitor.get('native_prefill')):
             raise RuntimeError('实时监控未连接到引擎')
-        if (command[0].parent / 'frontend' / 'vision_feature_cache.py').is_file():
+        if monitor.get('supports_images', True) and (command[0].parent / 'frontend' / 'vision_feature_cache.py').is_file():
             vision = monitor.get('vision_cache') or {}
             if (vision.get('capacity_bytes') != values['visionCacheMiB'] << 20
                     or vision.get('policy') != values['visionCachePolicy']):
@@ -469,7 +489,8 @@ def start(values, *, port=PRIMARY, force=False):
     except Exception as error:
         try:
             if online and previous:
-                restore, restore_env, _ = startup(previous, original=True, port=port)
+                previous_engine = {'version': restore_version} if restore_version else {}
+                restore, restore_env, _ = startup(previous, original=True, port=port, **previous_engine)
                 required(run(restore, restore_env))
             else:
                 required(run([LAUNCHER, 'stop', port]))

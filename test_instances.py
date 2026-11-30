@@ -129,6 +129,22 @@ class InstanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'KV 缓存精度'):
             manage.validate({'kvPrecision': '4-bit'})
 
+    def test_051_keeps_explicit_precision_and_selects_native_observer(self):
+        target = self.checkpoint('dense')
+        runner, panel = manage.RUNNER, self.root / 'panel.sh'
+        panel.touch()
+        preview = subprocess.CompletedProcess([], 0, f'model     {target}\nengine    ./build/inferd MTP=0\n', '')
+        values = manage.validate({'model': str(target), 'kvPrecision': '8-bit', 'step': 4096})
+        with patch.multiple(manage, CURRENT_RUNNER=runner, PREFILL_RUNNER=panel), \
+             patch.object(manage, 'run', return_value=preview) as run:
+            command, env, _ = manage.startup(values, port=8301)
+        self.assertEqual(command[0], panel)
+        self.assertIn('--context', run.call_args.args[0])
+        self.assertEqual({key: env[key] for key in ('KV8', 'PREFILL_STEP', 'INFERD_PANEL_ENGINE_VERSION',
+                                                    'INFERD_PANEL_PREFILL')},
+                         {'KV8': '1', 'PREFILL_STEP': '4096', 'INFERD_PANEL_ENGINE_VERSION': '0.5.1',
+                          'INFERD_PANEL_PREFILL': '1'})
+
     def test_apply_records_kv_precision_only_for_selected_port(self):
         self.add()
         target = self.checkpoint('dense')

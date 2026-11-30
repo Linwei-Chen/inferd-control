@@ -1,5 +1,5 @@
 #!/bin/zsh
-# 在安装了 inferd 0.4.5 的 Mac Studio 上运行。
+# 在安装了 inferd 的 Apple Silicon Mac 上运行。
 set -euo pipefail
 src=${0:A:h}
 mkdir -p "$HOME/Applications"
@@ -21,8 +21,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
     <key>CFBundleIconFile</key><string>AppIcon.icns</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.1.5</string>
-    <key>CFBundleVersion</key><string>7</string>
+    <key>CFBundleShortVersionString</key><string>1.1.8</string>
+    <key>CFBundleVersion</key><string>10</string>
     <key>LSMinimumSystemVersion</key><string>15.0</string>
     <key>LSUIElement</key><true/>
 </dict></plist>
@@ -32,7 +32,7 @@ PLIST
 /usr/bin/codesign --verify --strict "$app"
 helpers="$HOME/Library/Application Support/InferdMenu/bin"
 mkdir -p -m 700 "$helpers"
-for script in observe.py manage.py python-launcher.sh; do
+for script in observe.py vision_observer.py manage.py python-launcher.sh; do
   staged=$(mktemp "$helpers/.inferd-script.XXXXXX")
   cp "$src/$script" "$staged"
   chmod 755 "$staged"

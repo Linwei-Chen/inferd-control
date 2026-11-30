@@ -1,0 +1,141 @@
+--- a/src/core/scheduler.h
++++ b/src/core/scheduler.h
+@@ -92,6 +92,11 @@
+ };
+ 
+ // Engine → caller events. tokens: newly generated; done: finish reason "stop"/"length"/"error".
++inline bool panel_observability() {
++  const char* enabled = getenv("INFERD_PANEL_PREFILL");
++  return enabled && std::string_view(enabled) == "1";
++}
++
+ struct Event {
+   uint64_t id;
+   std::vector<int> tokens;
+@@ -99,6 +104,7 @@
+   std::string reason;
+   int prompt_tokens = 0, completion_tokens = 0, cached_tokens = 0;
+   std::string extra;  // raw JSON members appended to the done event (agent contexts: ,"ctx":{...})
++  std::string panel_line;  // 监控事件，独立于客户端 token。
+ };
+ 
+ struct PrefixCache {
+@@ -1974,7 +1980,9 @@
+     return "ok";
+   }
+   // Memory and cache occupancy for GET /v1/contexts and the benchmarks.
+-  std::string stats_json() const {
++  uint64_t panel_prefill_rows = 0;
++  double panel_prefill_ms = 0;
++  std::string stats_json(bool summary = false) const {
+     long trie = 0, trie_only = 0, pinned = 0, sess_snaps = 0;
+     for (auto& [id, n] : cache.nodes) {
+       trie++;
+@@ -2003,6 +2011,7 @@
+                spill->spill_s, spill->restore_s);
+       o += b;
+     }
++    if (summary) return o + "}";
+     o += ",\"contexts\":[";
+     bool first = true;
+     for (auto& [k, c] : contexts) { o += (first ? "" : ",") + ctx_json(k, c); first = false; }
+@@ -2874,6 +2883,33 @@
+       }
+       mtp->report_ids(rows);
+     }
++    static const bool panel = panel_observability();
++    if (panel) {
++      const bool mixed = std::any_of(who.begin(), who.end(), [&](int i) { return running[i].decoding(); });
++      const double ms = std::chrono::duration<double, std::milli>(
++          std::chrono::steady_clock::now() - t_plan).count();
++      auto input_rows = [&](size_t j) {
++        const Seq& s = running[who[j]];
++        return s.decoding() ? 0 : std::max(0, std::min(counts[j], (int)s.req.prompt.size() - work[j].pos0));
++      };
++      int total = 0;
++      for (size_t j = 0; j < who.size(); j++) total += input_rows(j);
++      if (total) { panel_prefill_rows += total; panel_prefill_ms += ms; }
++      for (size_t j = 0; j < who.size(); j++) {
++        const int rows = input_rows(j);
++        if (!rows) continue;
++        const Seq& s = running[who[j]];
++        char line[384];
++        snprintf(line, sizeof line,
++                 "{\"id\":%llu,\"prefill_rows\":%d,\"prefill_pos\":%d,\"prefill_cached\":%d,"
++                 "\"prefill_ms\":%.3f,\"prefill_mixed\":%s,\"prefill_total_rows\":%llu,\"prefill_total_ms\":%.3f}\n",
++                 (unsigned long long)s.req.id, rows, work[j].pos0 + rows, s.cached, ms,
++                 mixed ? "true" : "false", (unsigned long long)panel_prefill_rows, panel_prefill_ms);
++        Event progress{s.req.id};
++        progress.panel_line = line;
++        emit(progress);
++      }
++    }
+     // Commit: speculative blocks keep their accepted prefix plus the bonus token; everything else keeps all rows
+     // and samples one token after its last row.
+     std::vector<std::pair<int, std::string>> done;
+--- a/src/core/srv_proto.h
++++ b/src/core/srv_proto.h
+@@ -306,9 +306,10 @@
+     }
+     return true;
+   }
+-  bool take(std::deque<In>& got, bool idle, bool* at_eof = nullptr) {
++  bool take(std::deque<In>& got, bool idle, bool* at_eof = nullptr, int poll_idle_ms = 0) {
+     std::unique_lock<std::mutex> lk(mu);
+-    if (idle && !out.pending()) cv.wait(lk, [&] { return !lines.empty() || eof; });
++    if (idle && !out.pending() && !poll_idle_ms) cv.wait(lk, [&] { return !lines.empty() || eof; });
++    else if (idle && !out.pending()) cv.wait_for(lk, std::chrono::milliseconds(poll_idle_ms), [&] { return !lines.empty() || eof; });
+     else if (idle) cv.wait_for(lk, std::chrono::milliseconds(20), [&] { return !lines.empty() || eof; });
+     got.clear();
+     got.swap(lines);
+--- a/src/core/server_loop.h
++++ b/src/core/server_loop.h
+@@ -81,6 +81,7 @@
+   // ADMIT_GATHER_MS (gather_ms > 0): a request that wakes an idle loop waits for the requests right behind it (each
+   // within gather_ms of the previous, at most gather_max_ms in all) so they start in one step (Conn::gather).
+   double gather_ms = 0, gather_max_ms = 0;
++  int poll_idle_ms = 0;
+   bool round_idle = false;          // round runs after every wake-up, with nothing running too (server.mm steps the scheduler)
+   bool flush_before_round = false;  // events written while lines were handled go out before the round (server.mm's order)
+   bool stop_at_eof = false;         // lines that arrive with the end of input are handled, then the client is dropped with
+@@ -151,7 +152,7 @@
+     std::deque<In> lines;
+     bool eof = false;
+     const bool idle = waiting.empty() && running.empty() && !e.busy();
+-    if (!conn.take(lines, idle, &eof)) { alive = false; return; }
++    if (!conn.take(lines, idle, &eof, e.poll_idle_ms)) { alive = false; return; }
+     if (idle && e.gather_ms > 0 && !eof && std::any_of(lines.begin(), lines.end(), [](const In& l) { return l.gen; }))
+       conn.gather(lines, e.gather_ms, std::max(e.gather_ms, e.gather_max_ms));
+     e.guard([&] {
+--- a/tools/sched_engine.h
++++ b/tools/sched_engine.h
+@@ -234,6 +234,7 @@
+   eng.op = handle;
+   eng.connected = [&sch](const srv::Tok& tok) {
+     sch.emit = [&tok](const Event& e) {  // token (+ logprobs in extra) or done event lines (src/core/srv_proto.h)
++      if (!e.panel_line.empty()) { tok.write(e.panel_line); return; }
+       static std::string line;
+       line.clear();
+       srv::event_line(line, e.id, e.done, e.done ? 0 : e.tokens[0], e.reason, e.prompt_tokens, e.completion_tokens,
+@@ -242,7 +243,20 @@
+     };
+   };
+   eng.busy = [&sch] { return !sch.idle(); };
+-  eng.round = [&sch](std::vector<srv::Stream*>&, const srv::Tok&) { @autoreleasepool { sch.step(); } };
++  const bool panel = panel_observability();
++  eng.poll_idle_ms = panel ? 2000 : 0;
++  eng.round = [&sch, panel, next_sample = std::chrono::steady_clock::time_point{}]
++      (std::vector<srv::Stream*>&, const srv::Tok& tok) mutable {
++    @autoreleasepool { sch.step(); }
++    if (!panel) return;
++    const auto now = std::chrono::steady_clock::now();
++    if (now < next_sample) return;
++    next_sample = now + std::chrono::seconds(2);
++    const auto stamp = std::chrono::duration_cast<std::chrono::milliseconds>(
++        std::chrono::system_clock::now().time_since_epoch()).count();
++    tok.write("{\"id\":0,\"kv_sample\":{\"captured_at_ms\":" + std::to_string(stamp) +
++              ",\"stats\":" + sch.stats_json(true) + "}}\n");
++  };
+   eng.round_idle = true;
+   eng.gather_ms = (double)knob::strict(KN::ADMIT_GATHER_MS);  // 0: off (srv::Conn::gather)
+   eng.gather_max_ms = (double)knob::strict(KN::ADMIT_GATHER_MAX_MS);

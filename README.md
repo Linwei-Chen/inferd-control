@@ -9,27 +9,32 @@ Inferd Control is an independent SwiftUI menu-bar app for [inferd](https://githu
 - Run multiple checkpoints on separate localhost ports, with independent context, concurrency, decoding and cache settings.
 - Optionally sync the local model list to an existing Zcode provider. Other clients can use the localhost OpenAI-compatible endpoint directly.
 
-## Version 1.1.5
+## Version 1.1.8
+
+The app now prefers inferd 0.5.1 when installed. The 0.4.5 installation remains supported as a fallback.
+On 0.5.1, the app uses inferd's built-in visual cache, displays its activity, and supports the configured byte budget and
+LRU/FIFO choice. The optional native telemetry build adds live Prefill and periodic KV statistics for the shared Qwen engine.
 
 The default two-line readout uses a narrower, fixed-width menu item. Hold Command and drag the status item to reorder it in the macOS menu bar. The app displays the live Prefill and Decode rates when available and can show recent averages between requests. Prefill, SSD cache and sampling controls are visible directly in **模型与设置**.
 
 ## Install
 
-Requires an Apple Silicon Mac, the Swift compiler from Xcode or Command Line Tools, and the upstream **inferd v0.4.5** build for the installed macOS. See the [upstream release](https://github.com/Incept5-AI/inferd/releases/tag/v0.4.5) for supported macOS versions, assets, verified checksums, and source-build instructions.
+Requires an Apple Silicon Mac, the Swift compiler from Xcode or Command Line Tools, and the upstream **inferd v0.5.1** build for the installed macOS. See the [upstream release](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.1) for macOS versions, assets, checksums, and source-build instructions.
 
-1. Verify and extract the upstream release into `~/.local/opt`. For a source build, use the upstream `engine/tools/package.sh 0.4.5` from tag `v0.4.5` and extract its archive there. The result should contain `~/.local/opt/inferd-0.4.5/build/BUILD-INFO` and `run.sh`.
-2. From that upstream directory, run `zsh install.sh --model 27b` to install its Python environment and model, or run `zsh install.sh` and pick a compatible checkpoint already on the Mac. Install a `torchvision` build compatible with the environment's PyTorch if the chosen image processor requires it.
-3. From **this repository**, build the optional engine patches and the app.
+1. Verify and extract the upstream release into `~/.local/opt`. The result should contain `~/.local/opt/inferd-0.5.1/build/BUILD-INFO` and `run.sh`. Keep any existing 0.4.5 installation if you want to roll back.
+2. From that upstream directory, run `zsh install.sh --model 27b` to install its Python environment and model, or run `zsh install.sh` and choose an existing compatible checkpoint. The image processor may also need `torchvision` matching the environment's PyTorch.
+3. From **this repository**, build the app. To show live native Prefill and periodic KV stats, build the optional native observer first.
 
 ```zsh
-curl -fL https://github.com/Incept5-AI/inferd/archive/1d4f0acbb4f5b4cc4241843de6652fd2c5d19606.tar.gz -o inferd-v0.4.5-source.tar.gz
-zsh build-prefill.sh inferd-v0.4.5-source.tar.gz
-zsh install-vision-cache.sh
+curl -fL https://github.com/Incept5-AI/inferd/archive/805da8ea906a5bb72084dbd01a9cbb445e0edf70.tar.gz -o inferd-v0.5.1-source.tar.gz
+zsh build-observability.sh inferd-v0.5.1-source.tar.gz
 zsh install.sh
 open "$HOME/Applications/Inferd Control.app"
 ```
 
-Use `zsh install.sh` alone for the app and basic monitoring. The two patch scripts stage a separate engine directory. They keep the upstream installation and installed models available for rollback. Run `zsh install-vision-cache.sh --restore` to choose the standard vision frontend for the next start.
+Use `zsh install.sh` alone for basic monitoring. The optional observer uses a separate binary directory and the official frontend and Metal libraries. The 0.4.5-only scripts `build-prefill.sh` and `install-vision-cache.sh` remain available for existing installations.
+
+For existing Qwen profiles, the app explicitly selects the configured KV precision and keeps the 0.4.x numerical policy with inferd's `legacy` preset. The stock v0.5.1 launcher's independent GLM Flash, DeepSeek and Hy4 servers and direct GGUF starts use their own launch options. Use the upstream CLI for those starts.
 
 Under **模型与设置 → 上下文与调度 → KV 缓存精度**, choose 8-bit (default) or BF16. Each instance applies its own setting on restart. Gemma 4 uses BF16.
 
@@ -47,7 +52,7 @@ Each process has its own KV, vision cache and settings. For supported SSD caches
 
 ## What the patches do
 
-**Vision cache.** Stores already-computed BF16 image embeddings in RAM. When a client resends old screenshots, only cache misses run through the vision tower. The app exposes a byte limit, LRU or FIFO, and live image activity. With the Qwen3VL processor, byte-identical image files with warm entries also skip image decoding and resizing. File bytes, image count and pixel limits still apply. Restarting clears the visual cache.
+**Vision cache.** On 0.5.1, the upstream implementation stores BF16 image embeddings in RAM. The app reads its activity and exposes a byte limit and LRU/FIFO policy. With Qwen3VL, byte-identical image files with warm entries also skip decoding and resizing. File bytes, image count and pixel limits still apply. Restarting clears the visual cache.
 
 **Prefill telemetry.** The native scheduler reports successful prompt rows and step time. The front end consumes these progress records for local monitoring, while OpenAI-compatible clients receive standard response events.
 
@@ -57,6 +62,7 @@ Each process has its own KV, vision cache and settings. For supported SSD caches
 python3 -m pip install numpy
 python3 -m unittest -v test_instances test_vision_feature_cache
 swiftc -typecheck -parse-as-library InferdMenu.swift
+python3 tools/verify_051.py 18351 --exercise-drain --image-limit 4
 PYTHONPATH="$HOME/.local/opt/inferd-0.4.5-panel/frontend" \
   "$HOME/.venvs/inferd/bin/python" tools/test_vision_source_cache.py
 ```

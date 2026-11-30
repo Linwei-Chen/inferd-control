@@ -11,6 +11,7 @@ trap 'rm -rf -- "$stage"' EXIT
 tar -xzf "$1" -C "$stage" --strip-components=2 "inferd-$commit/engine/src" "inferd-$commit/engine/tools/server.mm"
 cd "$stage"
 /usr/bin/patch -p1 < "$src/native-prefill.patch"
+/usr/bin/patch -p1 < "$src/native-kv-stats.patch"
 mkdir -p build
 /usr/bin/xcrun clang++ -std=c++20 -O2 -fobjc-arc -framework Metal -framework Foundation \
     -framework IOKit -framework IOSurface tools/server.mm -o build/inferd

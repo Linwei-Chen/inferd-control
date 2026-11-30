@@ -1,6 +1,8 @@
 """启动原版 inferd 前端，额外观察本机引擎事件。"""
 
+import asyncio
 from collections import deque
+from contextlib import suppress
 from datetime import datetime
 import importlib.util
 import json
@@ -24,11 +26,24 @@ def main():
                           for key in json.loads(index.read_bytes()).get('weight_map', {}))
     vision_cache_initial = None
     vision_activity = None
+    upstream_vision_monitor = None
     if (source.parent / 'vision_feature_cache.py').is_file():
         import vision_feature_cache
         configure = getattr(vision_feature_cache.VisionFeatureCache, 'from_env', None)
         if configure is not None:
             vision_cache_initial = configure().stats
+        else:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from vision_observer import VisionObserver
+            upstream_vision_monitor = VisionObserver(
+                max(0, int(os.environ.get('INFERD_VISION_FEATURE_CACHE_MIB', '256'))) << 20,
+                os.environ.get('INFERD_VISION_FEATURE_CACHE_POLICY', 'lru'))
+            load_vision = server.vision
+
+            def observed_vision():
+                return upstream_vision_monitor.attach(load_vision())
+
+            server.vision = observed_vision
         vision_activity = getattr(vision_feature_cache, 'vision_activity', None)
 
     requests = {}
@@ -39,6 +54,8 @@ def main():
     native_prefill = os.environ.get('INFERD_PANEL_PREFILL') == '1'
     active_http = 0
     draining = False
+    kv_sample = None
+    pump = server.Engine.pump
     submit, release = server.Engine.submit, server.Engine.release
     next_event, read_json = server.next_event, server.read_json
     defaults = json.loads(os.environ.get('INFERD_PANEL_DEFAULTS', '{}'))
@@ -65,6 +82,29 @@ def main():
             decoder_count -= 1
             if not decoder_count:
                 decode_elapsed += stamp - decode_started
+
+    async def observed_pump(self, reader):
+        nonlocal kv_sample
+        queue = asyncio.Queue()
+        self.queues[0] = queue
+
+        async def collect():
+            nonlocal kv_sample
+            while True:
+                event = await queue.get()
+                sample = event.get('kv_sample')
+                if isinstance(sample, dict):
+                    kv_sample = sample
+
+        collector = asyncio.create_task(collect())
+        try:
+            await pump(self, reader)
+        finally:
+            self.queues.pop(0, None)
+            collector.cancel()
+            with suppress(asyncio.CancelledError):
+                await collector
+            kv_sample = None
 
     async def observed_submit(self, rid, body, op='gen'):
         if op == 'gen':
@@ -171,9 +211,14 @@ def main():
         vision_model = getattr(server, '_vision', None)
         if vision_cache is not None and vision_model is not None:
             vision_cache = vision_model.feature_cache.stats
+        activity = vision_activity.snapshot() if vision_activity is not None else None
+        if upstream_vision_monitor is not None and supports_images:
+            vision_cache, activity = upstream_vision_monitor.snapshot()
         return {'online': server.engine.alive, 'active_http': active_http, 'draining': draining,
+                'kv_sample': kv_sample,
                 'vision_cache': vision_cache, 'supports_images': supports_images,
-                'vision_activity': vision_activity.snapshot() if vision_activity is not None else None,
+                'vision_activity': activity,
+                'engine_version': os.environ.get('INFERD_PANEL_ENGINE_VERSION'),
                 'decode': window(output, now), 'history': list(history),
                 'decode_average': decode_average(now),
                 'native_prefill': native_prefill,
@@ -223,6 +268,7 @@ def main():
                 if track:
                     active_http -= 1
 
+    server.Engine.pump = observed_pump
     server.Engine.submit = observed_submit
     server.Engine.release = observed_release
     server.next_event = observed_event

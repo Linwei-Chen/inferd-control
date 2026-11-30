@@ -1,0 +1,66 @@
+--- a/src/scheduler.h
++++ b/src/scheduler.h
+@@ -1327,7 +1327,7 @@
+     return "ok";
+   }
+   // Memory and cache occupancy for GET /v1/contexts and the benchmarks.
+-  std::string stats_json() const {
++  std::string stats_json(bool summary_only = false) const {
+     long trie = 0, trie_only = 0, pinned = 0, sess_snaps = 0;
+     for (auto& [id, n] : cache.nodes) {
+       trie++;
+@@ -1345,6 +1345,7 @@
+              m.n_blocks, n_free, act.size(), trie, trie_only, pinned, KV_BLOCK, bm, m.n_slots, free_slots.size(),
+              snapshot_count, sess_snaps, sessions.size(), running.size(), waiting.size(), (unsigned long long)stat_preempted);
+     std::string o = b;
++    if (summary_only) return o + "}";
+     snprintf(b, sizeof b, ",\"spec_sampling\":{\"candidates\":%d,\"rows\":%llu,\"host_rows\":%llu,\"not_speculated\":%llu}",
+              m.vtop_k, (unsigned long long)stat_spec_sampled_rows, (unsigned long long)stat_spec_host_rows,
+              (unsigned long long)stat_spec_refused);
+--- a/tools/server.mm
++++ b/tools/server.mm
+@@ -448,6 +448,7 @@
+     const size_t max_out = (size_t)env_knob("INFERD_OUT_MIB", 64, 1, 1 << 16) << 20;
+     const double out_stall = env_knob_f("INFERD_OUT_STALL_S", 30, 0.1, 86400);
+     sch.prefill_step = prefill_step;
++    const bool panel_kv = getenv("INFERD_PANEL_PREFILL") && atoi(getenv("INFERD_PANEL_PREFILL")) != 0;
+     if (getenv("SPILL_DIR") && *getenv("SPILL_DIR") && (m.cfg.qwen4 || m.cfg.gemma)) {
+       // Codex review R09: the tier serialises neither Flash-Next's PLE conv state nor Gemma-4's per-layer KV shapes
+       fprintf(stderr, "inferd: SPILL_DIR ignored: the SSD tier does not support this model yet\n");
+@@ -576,12 +577,27 @@
+         }
+         out += b;
+       };
++      auto next_kv_sample = std::chrono::steady_clock::now();
++      // 事件编号 0 用于控制台统计，沿用非阻塞输出，不额外调度 GPU。
++      auto publish_kv = [&] {
++        const auto now = std::chrono::steady_clock::now();
++        if (!panel_kv || now < next_kv_sample || out.size() - out_off > 65536) return;
++        const auto stamp = std::chrono::duration_cast<std::chrono::milliseconds>(
++            std::chrono::system_clock::now().time_since_epoch()).count();
++        out += "{\"id\":0,\"kv_sample\":{\"captured_at_ms\":" + std::to_string(stamp) +
++               ",\"stats\":" + sch.stats_json(true) + "}}\n";
++        next_kv_sample = now + std::chrono::seconds(2);
++      };
+       for (;;) {
+         std::deque<Msg> msgs;
+         bool gone;
+         {
+           std::unique_lock<std::mutex> l(mu);
+-          if (sch.idle() && out.empty()) cv.wait(l, [] { return !inbox.empty() || client_gone; });
++          if (sch.idle() && out.empty()) {
++            auto input_ready = [] { return !inbox.empty() || client_gone; };
++            if (panel_kv) cv.wait_until(l, next_kv_sample, input_ready);
++            else cv.wait(l, input_ready);
++          }
+           else if (sch.idle()) cv.wait_for(l, std::chrono::milliseconds(20), [] { return !inbox.empty() || client_gone; });
+           msgs.swap(inbox);
+           inbox_bytes = 0;
+@@ -694,6 +710,7 @@
+         if (!gone && !flush_out(fd, out, out_off)) gone = true;  // events go out around each step, never blocking it (R02)
+         if (!gone) {
+           @autoreleasepool { sch.step(); }
++          publish_kv();
+           if (!flush_out(fd, out, out_off)) gone = true;
+           const auto now = std::chrono::steady_clock::now();
+           if (out.empty() || out_sent != seen_sent) out_progress = now, seen_sent = out_sent;
