@@ -279,6 +279,30 @@ enum ControlConfirmation {
     case remove
 }
 
+struct ControlOperation {
+    let action: String
+    let port: Int
+    let startedAt = Date()
+
+    var changesInstances: Bool { action == "add" || action == "remove" }
+    var appliesSettings: Bool { action == "apply" || action == "force-apply" }
+    var status: String? {
+        if appliesSettings { return "加载中" }
+        if action == "stop" || action == "force-stop" { return "卸载中" }
+        return nil
+    }
+
+    var message: String {
+        switch action {
+        case "force-apply": "正在重启端口 \(port) 并中断该实例的请求"
+        case "apply": "正在加载端口 \(port) 的模型"
+        case "stop": "正在卸载端口 \(port) 的模型"
+        case "force-stop": "正在强制卸载端口 \(port)"
+        default: "正在处理端口 \(port)"
+        }
+    }
+}
+
 @MainActor final class Console: ObservableObject {
     static let primaryPort = 8300
     @Published private(set) var selectedPort = primaryPort
@@ -289,7 +313,8 @@ enum ControlConfirmation {
     @Published var model: ModelCard?
     @Published var live: Live?
     @Published private(set) var cacheReading = CacheReading()
-    @Published var busy = true
+    @Published private(set) var selecting = true
+    @Published private(set) var operation: ControlOperation?
     @Published var message = ""
     @Published var isError = false
     @Published private(set) var qsaBudgetLimit = 0
@@ -303,8 +328,14 @@ enum ControlConfirmation {
     private var loop: Task<Void, Never>?
     private var cacheLoop: Task<Void, Never>?
     private var selectionVersion = 0
+    private var settingsReadVersion = 0
     private var drafts: [Int: Settings] = [:]
+    private let helperScript: URL
+    private let preferences: UserDefaults
     private let portPreference = "inferd.selectedPort"
+    var busy: Bool { selecting || operation != nil }
+    var canSelectPort: Bool { !selecting && operation?.changesInstances != true }
+    var settingsDisabled: Bool { selecting || operation?.port == selectedPort }
     var apiAddress: String { "http://127.0.0.1:\(selectedPort)/v1" }
     var suggestedPort: Int {
         (Self.primaryPort + 1...65535).first { candidate in !instances.contains { $0.port == candidate } } ?? 1024
@@ -324,12 +355,15 @@ enum ControlConfirmation {
         return URLSession(configuration: configuration)
     }()
 
-    init() {
+    init(helperScript: URL? = nil, preferences: UserDefaults = .standard) {
+        self.helperScript = helperScript ?? FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: "Library/Application Support/InferdMenu/bin/manage.py")
+        self.preferences = preferences
         loop = Task { [weak self] in
             guard let self else { return }
             do {
                 try await loadSettings(Self.primaryPort)
-                let last = UserDefaults.standard.integer(forKey: portPreference)
+                let last = self.preferences.integer(forKey: portPreference)
                 if last != Self.primaryPort && instances.contains(where: { $0.port == last }) {
                     changePort(last)
                     try await loadSettings(last)
@@ -340,7 +374,7 @@ enum ControlConfirmation {
             }
             if cacheLoop == nil { restartCachePolling() }
             await refresh(full: true)
-            busy = false
+            selecting = false
             var count = 0
             while !Task.isCancelled {
                 await self.refresh(full: count % 3 == 0)
@@ -421,40 +455,49 @@ enum ControlConfirmation {
     }
 
     private func helper(_ action: String, port: Int, input: Settings? = nil) async throws -> Data {
-        let bin = FileManager.default.homeDirectoryForCurrentUser
-            .appending(path: "Library/Application Support/InferdMenu/bin")
+        let script = helperScript
         let request = try input.map { try JSONEncoder().encode($0) }
-        return try await Task.detached {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-            process.arguments = [bin.appending(path: "manage.py").path, action, String(port)]
-            let result = Pipe()
-            process.standardOutput = result
-            process.standardError = result
-            let pipe = Pipe()
-            process.standardInput = pipe
-            try process.run()
-            if let request { try pipe.fileHandleForWriting.write(contentsOf: request) }
-            try pipe.fileHandleForWriting.close()
-            let data = result.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            return data
-        }.value
+        return try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(with: Result {
+                    let process = Process()
+                    process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+                    process.arguments = [script.path, action, String(port)]
+                    let result = Pipe()
+                    process.standardOutput = result
+                    process.standardError = result
+                    let pipe = Pipe()
+                    process.standardInput = pipe
+                    try process.run()
+                    if let request { try pipe.fileHandleForWriting.write(contentsOf: request) }
+                    try pipe.fileHandleForWriting.close()
+                    let data = result.fileHandleForReading.readDataToEndOfFile()
+                    process.waitUntilExit()
+                    return data
+                })
+            }
+        }
     }
 
-    private func loadSettings(_ port: Int) async throws {
+    private func loadSettings(_ port: Int, updateForm: Bool = true) async throws {
+        let selection = selectionVersion
+        if updateForm { settingsReadVersion += 1 }
+        let readVersion = settingsReadVersion
         let data = try await helper("state", port: port)
         let saved = try JSONDecoder().decode(Saved.self, from: data)
+        guard selection == selectionVersion, port == selectedPort, readVersion == settingsReadVersion else { return }
         instances = saved.instances
-        settings = drafts[port] ?? saved.settings
-        applied = saved.applied
         qsaBudgetLimit = saved.qsaBudgetLimit ?? (saved.qsaEngineAvailable == true ? 4096 : 0)
+        if updateForm {
+            settings = drafts[port] ?? saved.settings
+            applied = saved.applied
+        }
     }
 
     private func changePort(_ port: Int) {
         selectionVersion += 1
         selectedPort = port
-        UserDefaults.standard.set(port, forKey: portPreference)
+        preferences.set(port, forKey: portPreference)
         model = nil
         live = nil
         restartCachePolling()
@@ -462,15 +505,15 @@ enum ControlConfirmation {
     }
 
     func selectPort(_ port: Int) {
-        guard !busy, port != selectedPort else { return }
+        guard canSelectPort, port != selectedPort else { return }
         let previousPort = selectedPort
         drafts[previousPort] = settings
-        busy = true
+        selecting = true
         isError = false
         message = ""
         changePort(port)
         Task {
-            defer { busy = false }
+            defer { selecting = false }
             do {
                 try await loadSettings(port)
                 await refresh(full: true)
@@ -487,20 +530,15 @@ enum ControlConfirmation {
     func command(_ action: String, at portOverride: Int? = nil) {
         guard !busy else { return }
         let port = portOverride ?? selectedPort
-        let applying = action == "apply" || action == "force-apply"
+        let pending = ControlOperation(action: action, port: port)
+        let applying = pending.appliesSettings
         let uploadsSettings = applying || action == "preview" || action == "save"
         let input = uploadsSettings ? settings : nil
-        busy = true
+        operation = pending
+        message = ""
         isError = false
-        if action == "force-apply" {
-            message = "正在重启端口 \(port) 并中断该实例的请求…"
-        } else if action == "force-stop" {
-            message = "正在强制卸载端口 \(port)…"
-        } else {
-            message = applying ? "正在加载端口 \(port) 的模型…" : "正在处理端口 \(port)…"
-        }
         Task {
-            defer { busy = false }
+            defer { operation = nil }
             do {
                 let data = try await helper(action, port: port, input: input)
                 let result = try JSONDecoder().decode(Reply.self, from: data)
@@ -521,7 +559,7 @@ enum ControlConfirmation {
                     try await loadSettings(Self.primaryPort)
                 } else if applying || action == "save" {
                     drafts.removeValue(forKey: port)
-                    try await loadSettings(port)
+                    try await loadSettings(selectedPort, updateForm: port == selectedPort)
                 }
                 await refresh(full: true)
             } catch {
@@ -577,17 +615,26 @@ struct Panel: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     switch console.tab {
-                    case "模型与设置": settingsView
+                    case "模型与设置":
+                        settingsView.disabled(console.settingsDisabled)
+                        settingsActions
                     case "缓存与日志": cacheView
                     case "菜单栏": menuBarView
                     default: monitor
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
-            }.defaultScrollAnchor(.top).disabled(console.confirmation != nil || console.busy)
+            }.defaultScrollAnchor(.top).disabled(console.confirmation != nil)
             if let confirmation = console.confirmation {
                 confirmationView(confirmation)
             }
-            if !console.message.isEmpty {
+            if let operation = console.operation {
+                TimelineView(.periodic(from: operation.startedAt, by: 1)) { clock in
+                    let seconds = max(0, Int(clock.date.timeIntervalSince(operation.startedAt)))
+                    Text("\(operation.message) · \(seconds) 秒")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            } else if !console.message.isEmpty {
                 Text(console.message).font(.caption).textSelection(.enabled)
                     .foregroundStyle(console.isError ? Color.red : Color.secondary)
                     .lineLimit(5)
@@ -614,16 +661,18 @@ struct Panel: View {
                 Picker("实例", selection: Binding(get: { console.selectedPort }, set: console.selectPort)) {
                     ForEach(console.instances) { instance in
                         let online = console.onlinePorts.contains(instance.port)
-                        Text("\(instance.port) · \(instance.displayName(online: online))\(online ? " · 运行中" : "")")
+                        let phase = console.operation?.port == instance.port ? console.operation?.status : nil
+                        let suffix = phase.map { " · \($0)" } ?? (online ? " · 运行中" : "")
+                        Text("\(instance.port) · \(instance.displayName(online: online))\(suffix)")
                             .tag(instance.port)
                     }
-                }
+                }.disabled(!console.canSelectPort)
                 Button {
                     console.newPort = String(console.suggestedPort)
                     console.addingInstance.toggle()
                 } label: {
                     Image(systemName: "plus").accessibilityLabel("添加实例")
-                }.help("添加一个使用独立端口的模型服务")
+                }.help("添加一个使用独立端口的模型服务").disabled(console.busy)
             }
             if console.addingInstance {
                 HStack(spacing: 8) {
@@ -635,11 +684,11 @@ struct Panel: View {
                         console.addingInstance = false
                         console.command("add", at: port)
                     }.keyboardShortcut(.defaultAction)
-                        .disabled(Int(console.newPort).map { !(1024...65535).contains($0) } ?? true)
+                        .disabled(console.busy || (Int(console.newPort).map { !(1024...65535).contains($0) } ?? true))
                     Button("取消") { console.addingInstance = false }
                 }.padding(.horizontal, 5)
             }
-        }.controlSize(.small).disabled(console.busy || console.confirmation != nil)
+        }.controlSize(.small).disabled(console.confirmation != nil)
     }
 
     private func confirmationView(_ confirmation: ControlConfirmation) -> some View {
@@ -683,20 +732,24 @@ struct Panel: View {
     }
 
     var header: some View {
-        HStack(alignment: .top, spacing: 12) {
+        let phase = console.operation?.port == console.selectedPort ? console.operation?.status : nil
+        let model = console.model?.root
+            ?? (phase == "加载中" ? (console.settings.model as NSString).lastPathComponent : "当前未加载模型")
+        let color: Color = phase != nil ? .blue : (console.model == nil ? .secondary : .green)
+        return HStack(alignment: .top, spacing: 12) {
             Image(systemName: "gauge.with.dots.needle.50percent")
                 .font(.system(size: 23, weight: .medium)).foregroundStyle(.blue)
                 .frame(width: 39, height: 39).background(.blue.opacity(0.10), in: RoundedRectangle(cornerRadius: 11))
             VStack(alignment: .leading, spacing: 4) {
                 Text("inferd 控制台").font(.headline)
-                Text(console.model?.root ?? "当前未加载模型").font(.callout).foregroundStyle(.secondary)
+                Text(model).font(.callout).foregroundStyle(.secondary)
                     .lineLimit(2).textSelection(.enabled)
             }
             Spacer(minLength: 3)
             if console.busy { ProgressView().controlSize(.small) }
-            Text(console.model == nil ? "离线" : "运行中")
+            Text(phase ?? (console.model == nil ? "离线" : "运行中"))
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(console.model == nil ? Color.secondary : Color.green)
+                .foregroundStyle(color)
         }.accessibilityElement(children: .contain)
     }
 
@@ -981,22 +1034,25 @@ struct Panel: View {
                 Text("客户端传入的值优先。留空时，inferd 温度用 0.7，Top P 和 Top K 采用权重提供的默认值，思考按对话模板。")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            HStack {
-                Button("预览") { console.command("preview") }
-                Button("保存设置") { console.command("save") }
-                Spacer()
-                if console.selectedPort != Console.primaryPort && console.model == nil {
-                    Button("移除设置", role: .destructive) { console.confirmation = .remove }
-                }
-                Button("卸载") { console.confirmation = .stop }
-                Button(console.model == nil ? "加载并启动" : "应用并重启") {
-                    if console.model != nil { console.confirmation = .restart } else { console.command("apply") }
-                }.buttonStyle(.borderedProminent)
-            }.disabled(console.busy)
         }.task(id: model) {
             let budget = await Task.detached { Self.checkpointQSABudget(model) }.value
             if !Task.isCancelled { qsaCheckpoint = (model, budget) }
         }
+    }
+
+    var settingsActions: some View {
+        HStack {
+            Button("预览") { console.command("preview") }
+            Button("保存设置") { console.command("save") }
+            Spacer()
+            if console.selectedPort != Console.primaryPort && console.model == nil {
+                Button("移除设置", role: .destructive) { console.confirmation = .remove }
+            }
+            Button("卸载") { console.confirmation = .stop }
+            Button(console.model == nil ? "加载并启动" : "应用并重启") {
+                if console.model != nil { console.confirmation = .restart } else { console.command("apply") }
+            }.buttonStyle(.borderedProminent)
+        }.disabled(console.busy)
     }
 
     nonisolated private static func checkpointQSABudget(_ model: String) -> Int? {
@@ -1232,7 +1288,9 @@ private struct StatusReadout: View, Equatable {
     }
 }
 
+#if !INFERD_CONTROL_TEST
 @main struct InferdControl: App {
     @NSApplicationDelegateAdaptor(MenuDelegate.self) private var menu
     var body: some Scene { SwiftUI.Settings { EmptyView() } }
 }
+#endif

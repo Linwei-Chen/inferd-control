@@ -9,6 +9,10 @@ Inferd Control is an independent SwiftUI menu-bar app for [inferd](https://githu
 - Run multiple checkpoints on separate localhost ports, with independent context, concurrency, decoding and cache settings.
 - Optionally sync the local model list to an existing Zcode provider. Other clients can use the localhost OpenAI-compatible endpoint directly.
 
+## Version 1.1.10
+
+Model loading runs in the background. The panel shows the affected port and elapsed time, and you can keep monitoring or switch to another instance while the operation runs.
+
 ## Version 1.1.9
 
 On the optional native build, **模型与设置 → 上下文与调度 → QSA 注意力预算** lets a Flash-Next instance use the checkpoint default (2,048 for the official model), 4,096, or 8,192 selected tokens per query. The experimental presets keep the model's four-token index groups. A larger budget reads more of the retrieved history and can increase latency and temporary GPU memory. The driver allocates the buffers at startup, so a change takes effect when the selected instance restarts. **缓存与日志** shows the value reported by the running engine.
@@ -64,6 +68,8 @@ Each process has its own KV, vision cache and settings. For supported SSD caches
 python3 -m pip install numpy
 python3 -m unittest -v test_instances test_vision_feature_cache
 swiftc -typecheck -parse-as-library InferdMenu.swift
+swiftc -D INFERD_CONTROL_TEST -parse-as-library InferdMenu.swift tools/test_loading.swift -o /tmp/inferd-test-loading
+/tmp/inferd-test-loading
 python3 tools/verify_051.py 18351 --exercise-drain --image-limit 4
 PYTHONPATH="$HOME/.local/opt/inferd-0.4.5-panel/frontend" \
   "$HOME/.venvs/inferd/bin/python" tools/test_vision_source_cache.py
