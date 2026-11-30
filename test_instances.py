@@ -145,6 +145,37 @@ class InstanceTests(unittest.TestCase):
                                                     'INFERD_PANEL_PREFILL')},
                          {'KV8': '1', 'PREFILL_STEP': '4096', 'INFERD_PANEL_ENGINE_VERSION': '0.5.1',
                           'INFERD_PANEL_PREFILL': '1'})
+        self.assertEqual(env['INFERD_PRESET'], 'legacy')
+        self.assertNotIn('PREFILL_PRIO', env)
+
+    def test_flash_schedule_defaults_and_explicit_overrides(self):
+        flash = self.checkpoint('renamed-flash')
+        manage.atomic_json(flash / 'config.json', {'text_config': {'model_type': 'qwen4_exp_text'}})
+        preview = subprocess.CompletedProcess([], 0, f'model     {flash}\nengine    ./build/inferd MTP=1\n', '')
+        knobs = ('INFERD_PRESET', 'KV8', 'PREFILL_STEP', 'PREFILL_PRIO', 'ATTN_IQ')
+        with patch.object(manage, 'CURRENT_RUNNER', manage.RUNNER), \
+             patch.object(manage, 'run', return_value=preview) as run:
+            for model in ('flash-next', str(flash)):
+                values = manage.validate({'model': model})
+                command, env, _ = manage.startup(values)
+                self.assertEqual(command[3], 2048)
+                self.assertEqual(tuple(env[key] for key in knobs), ('exact', '1', '8192', '0', '0'))
+                self.assertEqual(run.call_args.args[1]['INFERD_PRESET'], 'exact')
+                self.assertNotIn('QSA_INDEXER_BUDGET', env)
+            custom = values | {'preset': 'fast', 'kvPrecision': 'bf16', 'prefillStep': 4096, 'prefillPrio': 4}
+            _, env, _ = manage.startup(custom)
+            self.assertEqual(tuple(env.get(key) for key in knobs), ('fast', '0', '4096', '4', None))
+            _, env, _ = manage.startup(values, original=True)
+            self.assertEqual(tuple(env.get(key) for key in knobs), ('legacy', '1', '2048', None, None))
+            _, env, _ = manage.startup(values | {'preset': 'exact', 'prefillStep': 8192, 'prefillPrio': 0},
+                                       original=True)
+            self.assertEqual(tuple(env.get(key) for key in knobs), ('exact', '1', '8192', '0', '0'))
+
+    def test_schedule_rejects_out_of_range_values(self):
+        for field, value in (('preset', 'unknown'), ('prefillStep', 0), ('prefillStep', 16384),
+                             ('prefillPrio', -1), ('prefillPrio', 65), ('prefillPrio', False)):
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                manage.validate({field: value})
 
     def test_apply_records_kv_precision_only_for_selected_port(self):
         self.add()

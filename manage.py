@@ -35,6 +35,7 @@ PRIMARY = 8300
 FLASH = 'Qwen3.8-Flash-Next-oQ4e-mtp'
 DEFAULT = {'model': '27b', 'draftMode': 'auto', 'draftPath': '', 'mtpDrafts': None, 'agents': 4,
            'context': 32768, 'kv': 4, 'snapshots': 8, 'step': 2048, 'qsaBudget': None,
+           'preset': None, 'prefillStep': None, 'prefillPrio': None,
            'kvPrecision': '8-bit', 'qa8': 'auto', 'pf8': 'auto', 'spillPath': '', 'spillGiB': 64,
            'persist': True, 'temperature': '', 'topP': '', 'topK': '', 'thinking': 'auto',
            'imageMaxCount': 16, 'visionCacheMiB': 256, 'visionCachePolicy': 'lru'}
@@ -128,8 +129,9 @@ def run(argv, extra=None, timeout=530):
     env = {**os.environ, 'PATH': '/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin',
            'INFERD_MODELS': os.environ.get('INFERD_MODELS', str(HOME / 'models')), 'INFERD_HOST': '127.0.0.1',
            'INFERD_LOGS': str(HOME / 'inference/logs')}
-    # 控制台实例只按自身保存的预算启动。
-    env.pop('QSA_INDEXER_BUDGET', None)
+    # 这些控制台设置不继承登录环境中的覆盖值。
+    for key in ('QSA_INDEXER_BUDGET', 'PREFILL_PRIO'):
+        env.pop(key, None)
     env.update(extra or {})
     return subprocess.run([str(item) for item in argv], env=env, text=True,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
@@ -171,6 +173,12 @@ def validate(user):
     drafts = values['mtpDrafts']
     if drafts is not None and (type(drafts) is not int or not 1 <= drafts <= 15):
         raise ValueError('MTP 每轮草稿数须为 1–15，或使用引擎默认值')
+    if values['preset'] not in (None, 'exact', 'fast', 'legacy'):
+        raise ValueError('推理预设须为按模型、exact、fast 或 legacy')
+    for key, low, high in (('prefillStep', 256, 8192), ('prefillPrio', 0, 64)):
+        value = values[key]
+        if value is not None and (type(value) is not int or not low <= value <= high):
+            raise ValueError(f'{key} 的可用范围为 {low}–{high}，也可使用自动')
     budget = values['qsaBudget']
     if budget is not None and (type(budget) is not int or budget not in (2048, 4096, 8192)):
         raise ValueError('QSA 注意力预算须为 2048、4096、8192 或按模型')
@@ -228,6 +236,11 @@ def qsa_budget_limit():
     return 8192 if (CURRENT_QSA_PANEL.parent / 'build/QSA-BUDGET-8192').is_file() else 4096
 
 
+def flash_checkpoint(model, config):
+    return (model in ('flash-next', FLASH)
+            or str(config.get('text_config', config).get('model_type', '')).startswith('qwen4_exp'))
+
+
 def startup(values, original=False, *, port=PRIMARY, version=None):
     runner, panel = (LEGACY_RUNNER, LEGACY_PANEL) if version == '0.4.5' else (RUNNER, PREFILL_RUNNER)
     modern = runner == CURRENT_RUNNER
@@ -241,18 +254,28 @@ def startup(values, original=False, *, port=PRIMARY, version=None):
     if not runner.is_file():
         raise ValueError('请先按 README 安装 inferd 0.5.1')
     model = values['model']
+    input_config = {}
     if model not in {'flash-next', '27b', '27b-8bit'}:
         model = str(Path(model).expanduser().resolve())
-        if not (Path(model) / 'config.json').is_file():
+        config_path = Path(model) / 'config.json'
+        if not config_path.is_file():
             raise ValueError('模型目录缺少 config.json')
+        input_config = load(config_path, {})
     draft = values['draftMode']
     options = [runner, 'start', '--model', model, '--port', port, '--spill', 'off', '--dry-run']
     preview_env = None
     if modern:
+        flash_default = flash_checkpoint(Path(model).name, input_config) and not original
+        preset = values['preset'] or ('exact' if flash_default else 'legacy')
+        flash_exact = flash_default and preset == 'exact'
+        prefill_step = values['prefillStep'] or (8192 if flash_exact else values['step'])
+        prefill_prio = values['prefillPrio']
+        if prefill_prio is None and flash_exact:
+            prefill_prio = 0
         options += ['--agents', values['agents'], '--context', values['context'],
                     '--kv', values['kv'], '--snapshots', values['snapshots']]
-        preview_env = {'INFERD_PRESET': 'legacy', 'KV8': str(int(values['kvPrecision'] == '8-bit')),
-                       'PREFILL_STEP': str(values['step'])}
+        preview_env = {'INFERD_PRESET': preset, 'KV8': str(int(values['kvPrecision'] == '8-bit')),
+                       'PREFILL_STEP': str(prefill_step)}
     if draft == 'off' or draft == 'mtp':
         options += ['--draft', 'none']
     if draft == 'dflash':
@@ -271,7 +294,7 @@ def startup(values, original=False, *, port=PRIMARY, version=None):
     env_fields = dict(part.split('=', 1) for part in shlex.split(engine) if part.startswith(('DRAFT=', 'MTP=')))
     model_config = load(model_path / 'config.json', {})
     language = model_config.get('text_config', model_config)
-    is_flash = (model_path.name == FLASH or str(language.get('model_type', '')).startswith('qwen4_exp'))
+    is_flash = flash_checkpoint(model_path.name, model_config)
     if budget is not None and (not str(language.get('model_type', '')).startswith('qwen4_exp')
                                or language.get('indexer_compress_ratio') != 4
                                or not language.get('indexer_head_dim')):
@@ -312,8 +335,12 @@ def startup(values, original=False, *, port=PRIMARY, version=None):
     if env['MTP'] == '1' and values.get('mtpDrafts') is not None:
         env['MTP_K'] = str(values['mtpDrafts'])
     if modern:
-        env['INFERD_PRESET'] = 'legacy'
-        env['PREFILL_STEP'] = str(values['step'])
+        env['INFERD_PRESET'] = preset
+        env['PREFILL_STEP'] = str(prefill_step)
+        if prefill_prio is not None:
+            env['PREFILL_PRIO'] = str(prefill_prio)
+        if is_flash and preset == 'exact':
+            env['ATTN_IQ'] = '0'
     if budget is not None:
         env['QSA_INDEXER_BUDGET'] = str(budget)
     env['INFERD_PANEL_ENGINE_VERSION'] = '0.5.1' if modern else '0.4.5'
@@ -443,7 +470,7 @@ def state(port):
                           'appliedModel': entry['applied']['model'] if entry['applied'] else None})
     budget_limit = qsa_budget_limit()
     return {**profile_state(port), 'instances': instances, 'qsaEngineAvailable': budget_limit > 0,
-            'qsaBudgetLimit': budget_limit}
+            'qsaBudgetLimit': budget_limit, 'presetAvailable': RUNNER == CURRENT_RUNNER}
 
 
 def model_weights_size(target, draft):
@@ -515,7 +542,11 @@ def start(values, *, port=PRIMARY, force=False):
                     or vision.get('policy') != values['visionCachePolicy']):
                 raise RuntimeError('inferd 未应用预期的视觉缓存设置')
         effective_precision = '8-bit' if env['KV8'] == '1' else 'bf16'
-        save_profile(port, values, values | {'kvPrecision': effective_precision}, started=True)
+        applied = values | {'kvPrecision': effective_precision}
+        if 'INFERD_PRESET' in env:
+            applied |= {'preset': env['INFERD_PRESET'], 'prefillStep': int(env['PREFILL_STEP']),
+                        'prefillPrio': int(env['PREFILL_PRIO']) if 'PREFILL_PRIO' in env else None}
+        save_profile(port, values, applied, started=True)
     except Exception as error:
         try:
             if online and previous:
@@ -553,8 +584,15 @@ def main(action, port=PRIMARY):
             precision += '（模型要求）'
         budget = env.get('QSA_INDEXER_BUDGET')
         qsa = f' · QSA 预算 {int(budget):,} token' if budget else ''
+        if 'INFERD_PRESET' in env:
+            prio = env.get('PREFILL_PRIO', '引擎默认')
+            schedule = (f'预设 {env["INFERD_PRESET"]} · 基础步长 {command[3]} · '
+                        f'纯读入预算 {env["PREFILL_STEP"]} · 混跑扩块门槛 {prio}\n')
+        else:
+            schedule = ''
         return {'message': f'{target.name} · {base_url(port)}/v1\n{draft}{qsa}\n'
                            f'{command[2]} 路 · {int(command[-1]):,} token · KV {command[4]} GiB · {precision}\n'
+                           f'{schedule}'
                            f'单次请求最多 {env["INFERD_IMAGE_MAX_COUNT"]} 张图\n视觉缓存：{vision}'}
     values = validate(json.load(sys.stdin)) if action in {'save', 'apply', 'wait-and-apply', 'force-apply'} else None
     deadline = time.monotonic() + 3600

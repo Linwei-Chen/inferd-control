@@ -13,6 +13,9 @@ struct Settings: Codable, Sendable {
     var kvPrecision = "8-bit"
     var snapshots = 8
     var step = 2048
+    var preset: String?
+    var prefillStep: Int?
+    var prefillPrio: Int?
     var qsaBudget: Int?
     var qa8 = "auto"
     var pf8 = "auto"
@@ -44,6 +47,7 @@ struct Saved: Decodable {
     let instances: [InstanceProfile]
     let qsaEngineAvailable: Bool?
     let qsaBudgetLimit: Int?
+    let presetAvailable: Bool?
 }
 struct Reply: Decodable { let message: String?; let error: String? }
 struct Models: Decodable { let data: [ModelCard] }
@@ -318,6 +322,7 @@ struct ControlOperation {
     @Published var message = ""
     @Published var isError = false
     @Published private(set) var qsaBudgetLimit = 0
+    @Published private(set) var presetAvailable = false
     @Published var tab = "监控"
     @Published var confirmation: ControlConfirmation?
     @Published var addingInstance = false
@@ -488,6 +493,7 @@ struct ControlOperation {
         guard selection == selectionVersion, port == selectedPort, readVersion == settingsReadVersion else { return }
         instances = saved.instances
         qsaBudgetLimit = saved.qsaBudgetLimit ?? (saved.qsaEngineAvailable == true ? 4096 : 0)
+        presetAvailable = saved.presetAvailable ?? false
         if updateForm {
             settings = drafts[port] ?? saved.settings
             applied = saved.applied
@@ -918,6 +924,33 @@ struct Panel: View {
         }
     }
 
+    func scheduleOptions(flashNext: Bool) -> some View {
+        let defaultPreset = flashNext ? "exact" : "legacy"
+        let flashExact = flashNext && (console.settings.preset ?? defaultPreset) == "exact"
+        let steps = Set([1024, 2048, 4096, 8192, console.settings.prefillStep ?? 8192]).sorted()
+        let priorities = Set([0, 1, 2, 4, 8, 16, 32, 64, console.settings.prefillPrio ?? 0]).sorted()
+        return Group {
+            Picker("推理预设", selection: $console.settings.preset) {
+                Text("按模型（\(defaultPreset)）").tag(nil as String?)
+                ForEach(["exact", "fast", "legacy"], id: \.self) { preset in
+                    Text(preset).tag(Optional(preset))
+                }
+            }
+            Picker("纯读入步长（token）", selection: $console.settings.prefillStep) {
+                Text(flashExact ? "按预设（8,192）" : "跟随基础步长").tag(nil as Int?)
+                ForEach(steps, id: \.self) { step in Text(step.formatted()).tag(Optional(step)) }
+            }
+            Picker("混跑扩块门槛", selection: $console.settings.prefillPrio) {
+                Text(flashExact ? "按预设（0）" : "按引擎").tag(nil as Int?)
+                ForEach(priorities, id: \.self) { count in
+                    Text(count == 0 ? "0 · 不扩块" : "\(count) 路").tag(Optional(count))
+                }
+            }
+            Text("出字路数在门槛内时，读入可以用更大的步长。设为 0 时，混跑沿用基础步长。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
     var settingsView: some View {
         let model = console.settings.model
         let resolvedBudget = qsaCheckpoint?.model == model ? qsaCheckpoint?.budget : nil
@@ -927,6 +960,9 @@ struct Panel: View {
             if newValue != console.settings.model {
                 console.settings.model = newValue
                 console.settings.qsaBudget = nil
+                console.settings.preset = nil
+                console.settings.prefillStep = nil
+                console.settings.prefillPrio = nil
             }
         })
         return Group {
@@ -989,9 +1025,8 @@ struct Panel: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 integer("基础调度步长（token）", $console.settings.step)
-                if flashNext {
-                    Text("Flash-Next 的读入预算默认是每步合计 8,192 token。基础步长从 4,096 调到 8,192 时，该读入预算相同。")
-                        .font(.caption).foregroundStyle(.secondary)
+                if console.presetAvailable {
+                    scheduleOptions(flashNext: flashNext)
                 }
                 integer("内存快照数", $console.settings.snapshots)
             }
@@ -1126,6 +1161,10 @@ struct Panel: View {
                 }
                 if let applied = console.applied, console.model != nil {
                     LabeledContent("应用设置", value: "\(applied.agents) 路 · \(applied.kv) GiB KV · 步长 \(applied.step)")
+                    if let preset = applied.preset, let step = applied.prefillStep {
+                        let prio = applied.prefillPrio.map { String($0) } ?? "按引擎"
+                        LabeledContent("应用调度", value: "\(preset) · 纯读入 \(step.formatted()) · 门槛 \(prio)")
+                    }
                     LabeledContent("已应用 KV 精度", value: applied.kvPrecision == "bf16" ? "BF16" : "8-bit")
                     LabeledContent("SSD 前缀缓存", value: applied.spillPath.isEmpty ? "关闭" : applied.spillPath)
                 }
