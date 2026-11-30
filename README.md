@@ -93,6 +93,8 @@ For QSA, run `tools/verify_qsa_budget.py PORT CHECKPOINT/tokenizer.json RESULT.j
 
 See the [19- and 47-image benchmark](docs/vision-cache-benchmark.md) for the pre-decode comparison and reproduction steps.
 
+See the [Flash-Next concurrency benchmark](docs/benchmarks/flash-next-m5-ultra/) for 30 test cases on a 64-GPU-core M5 Ultra Mac Studio, including Preset, MTP, QSA and KV comparisons, timing and memory data, and Quick64 reproduction steps.
+
 ## License
 
 [Apache-2.0](LICENSE). Upstream acknowledgments and patch provenance are in [NOTICE](NOTICE).
