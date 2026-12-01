@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Metal
 import SwiftUI
 
 struct Settings: Codable, Sendable {
@@ -66,6 +67,7 @@ struct ModelCard: Decodable {
 struct Live: Decodable {
     let online: Bool?
     let engineVersion: String?
+    let engineKind: String?
     let decode: Double
     let nativePrefill: Bool?
     let prefillRate: Double?
@@ -342,6 +344,7 @@ struct ControlOperation {
     @Published private(set) var qsaBudgetLimit = 0
     @Published private(set) var presetAvailable = false
     @Published private(set) var elasticKVAvailable = false
+    @Published private(set) var wiredLimitMiB = Console.readGPUOverride()
     @Published var tab = "监控"
     @Published var panelVisible = false
     @Published var confirmation: ControlConfirmation?
@@ -358,10 +361,22 @@ struct ControlOperation {
     private let helperScript: URL
     private let preferences: UserDefaults
     private let portPreference = "inferd.selectedPort"
+    private let metalDevice = MTLCreateSystemDefaultDevice()
     var busy: Bool { selecting || operation != nil }
     var canSelectPort: Bool { !selecting && operation?.changesInstances != true }
     var settingsDisabled: Bool { selecting || operation?.port == selectedPort }
     var apiAddress: String { "http://127.0.0.1:\(selectedPort)/v1" }
+    var metalBudgetGiB: Double? {
+        metalDevice.map { Double($0.recommendedMaxWorkingSetSize) / 1_073_741_824 }
+    }
+    var supportsGPU240: Bool { ProcessInfo.processInfo.physicalMemory == 256 * 1_073_741_824 }
+
+    nonisolated private static func readGPUOverride() -> Int? {
+        var value: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        guard sysctlbyname("iogpu.wired_limit_mb", &value, &size, nil, 0) == 0 else { return nil }
+        return Int(value)
+    }
     var suggestedPort: Int {
         (Self.primaryPort + 1...65535).first { candidate in !instances.contains { $0.port == candidate } } ?? 1024
     }
@@ -425,7 +440,7 @@ struct ControlOperation {
         cacheLoop = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                if live?.kvSample == nil {
+                if live?.kvSample == nil && live?.engineKind != "glm5f" {
                     let cache = await fetch("/v1/cache", port: port, as: Cache.self, using: cacheClient)
                     guard !Task.isCancelled else { return }
                     if live?.kvSample == nil { cacheReading.record(cache) }
@@ -458,6 +473,8 @@ struct ControlOperation {
         let version = selectionVersion
         async let current = fetch("/_inferd_panel/live", port: port, as: Live.self)
         if full {
+            let limit = Self.readGPUOverride()
+            if limit != wiredLimitMiB { wiredLimitMiB = limit }
             async let models = fetch("/v1/models", port: port, as: Models.self)
             async let health = fetch("/health", port: port, as: Health.self)
             async let others = otherOnlinePorts(instances.map(\.port).filter { $0 != port })
@@ -482,12 +499,17 @@ struct ControlOperation {
     private func helper(_ action: String, port: Int, input: Settings? = nil) async throws -> Data {
         let script = helperScript
         let request = try input.map { try JSONEncoder().encode($0) }
+        let metalBudget = metalDevice?.recommendedMaxWorkingSetSize
         return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 continuation.resume(with: Result {
                     let process = Process()
                     process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
                     process.arguments = [script.path, action, String(port)]
+                    if let metalBudget {
+                        process.environment = ProcessInfo.processInfo.environment.merging(
+                            ["INFERD_CONTROL_METAL_BYTES": String(metalBudget)], uniquingKeysWith: { _, value in value })
+                    }
                     let result = Pipe()
                     process.standardOutput = result
                     process.standardError = result
@@ -573,6 +595,7 @@ struct ControlOperation {
                 let result = try JSONDecoder().decode(Reply.self, from: data)
                 message = result.error ?? result.message ?? "已完成"
                 isError = result.error != nil
+                if action == "gpu-240" || action == "gpu-auto" { wiredLimitMiB = Self.readGPUOverride() }
                 guard !isError else { return }
                 if port == selectedPort && (applying || action == "stop" || action == "force-stop") {
                     restartCachePolling()
@@ -627,7 +650,7 @@ struct ControlOperation {
 
 struct Panel: View {
     @ObservedObject var console: Console
-    @State private var qsaCheckpoint: (model: String, budget: Int?)?
+    @State private var checkpoint: (model: String, budget: Int?, glm: Bool)?
     @AppStorage("inferd.usagePeriod") private var usagePeriod = UsagePeriod.today
     @AppStorage("inferd.usageAllPorts") private var usageAllPorts = false
     @State private var usageStore = TokenUsageStore()
@@ -1132,7 +1155,8 @@ struct Panel: View {
 
     var settingsView: some View {
         let model = console.settings.model
-        let resolvedBudget = qsaCheckpoint?.model == model ? qsaCheckpoint?.budget : nil
+        let resolvedBudget = checkpoint?.model == model ? checkpoint?.budget : nil
+        let glm = checkpoint?.model == model && checkpoint?.glm == true
         let defaultBudget = model == "flash-next" ? 2048 : resolvedBudget
         let flashNext = defaultBudget != nil || model.localizedCaseInsensitiveContains("flash-next")
         let modelPath = Binding(get: { console.settings.model }, set: { newValue in
@@ -1142,6 +1166,14 @@ struct Panel: View {
                 console.settings.preset = nil
                 console.settings.prefillStep = nil
                 console.settings.prefillPrio = nil
+                if Self.checkpointFeatures(newValue).glm {
+                    console.settings.agents = 4
+                    console.settings.context = 20_480
+                    console.settings.draftMode = "auto"
+                    console.settings.elasticKV = false
+                    console.settings.spillPath = ""
+                    console.settings.thinking = "auto"
+                }
             }
         })
         return Group {
@@ -1150,107 +1182,149 @@ struct Panel: View {
                     Button("Flash-Next oQ4e") { modelPath.wrappedValue = "flash-next" }
                     Button("Qwen 27B 4-bit") { modelPath.wrappedValue = "27b" }
                     Button("Qwen 27B 8-bit") { modelPath.wrappedValue = "27b-8bit" }
+                    Button("GLM-5.3-Flash…") { console.pickFolder(into: modelPath) }
                 }.controlSize(.small)
                 pathField("预设或本机模型目录", modelPath)
-                Picker("投机解码", selection: $console.settings.draftMode) {
-                    Text("按模型自动选择").tag("auto"); Text("关闭").tag("off")
-                    Text("内置 MTP").tag("mtp"); Text("外置 DFlash").tag("dflash")
-                }
-                if console.settings.draftMode == "dflash" { pathField("草稿权重目录", $console.settings.draftPath) }
-                if console.settings.draftMode == "mtp" || (console.settings.draftMode == "auto" && flashNext) {
-                    Picker("MTP 每轮草稿数", selection: $console.settings.mtpDrafts) {
-                        Text("引擎默认（3）").tag(nil as Int?)
-                        ForEach(1...15, id: \.self) { count in
-                            Text("\(count)").tag(Optional(count))
+                if glm {
+                    Text("独立 GLM 引擎 · 文本和工具调用 · 内存前缀缓存")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Picker("投机解码", selection: $console.settings.draftMode) {
+                        Text("按模型自动选择").tag("auto"); Text("关闭").tag("off")
+                        Text("内置 MTP").tag("mtp"); Text("外置 DFlash").tag("dflash")
+                    }
+                    if console.settings.draftMode == "dflash" { pathField("草稿权重目录", $console.settings.draftPath) }
+                    if console.settings.draftMode == "mtp" || (console.settings.draftMode == "auto" && flashNext) {
+                        Picker("MTP 每轮草稿数", selection: $console.settings.mtpDrafts) {
+                            Text("引擎默认（3）").tag(nil as Int?)
+                            ForEach(1...15, id: \.self) { count in
+                                Text("\(count)").tag(Optional(count))
+                            }
                         }
                     }
-                }
-                if flashNext && console.settings.draftMode == "dflash" {
-                    Text("这版 inferd 的 Flash-Next 支持内置 MTP。外置 DFlash 适用于兼容的模型，例如 Qwen 27B。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            if console.presetAvailable {
-                presetOptions(flashNext: flashNext)
-            }
-            box("上下文与调度") {
-                integer("每路上下文上限", $console.settings.context)
-                if let defaultBudget {
-                    let selectedBudget = Binding<Int?>(get: {
-                        let value = console.settings.qsaBudget
-                        return value == defaultBudget ? nil : value
-                    }, set: { console.settings.qsaBudget = $0 })
-                    Picker("QSA 注意力预算", selection: selectedBudget) {
-                        Text("按模型（\(defaultBudget)）").tag(nil as Int?)
-                        ForEach([2048, 4096, 8192].filter {
-                            $0 != defaultBudget && ($0 <= console.qsaBudgetLimit || $0 == console.settings.qsaBudget)
-                        }, id: \.self) { budget in
-                            Text(budget == 2048 ? "2048" : "\(budget)（实验）").tag(Optional(budget))
-                                .disabled(budget > console.qsaBudgetLimit)
-                        }
-                    }.disabled(console.qsaBudgetLimit == 0)
-                    Text(console.qsaBudgetLimit >= 8192
-                         ? "每组 4 token。预算越高，长上下文时可读取更多历史。重启所选实例后生效。"
-                         : "重新编译 inferd 引擎即可使用全部 QSA 档位。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                integer("同时处理的请求", $console.settings.agents)
-                kvPoolOptions
-                if !console.presetAvailable {
-                    kvPrecisionOption
-                    Text("同样的缓存池，8-bit 能保留更多上下文。应用并重启所选实例后生效。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                integer("基础调度步长（token）", $console.settings.step)
-                if console.presetAvailable {
-                    scheduleOptions(flashNext: flashNext)
-                }
-                integer("内存快照数", $console.settings.snapshots)
-            }
-            box("图片与视觉缓存") {
-                integer("单次请求图片上限", $console.settings.imageMaxCount)
-                Text("历史截图也计入单次请求上限。")
-                    .font(.caption).foregroundStyle(.secondary)
-                integer("视觉缓存上限（MiB）", $console.settings.visionCacheMiB)
-                Picker("视觉缓存满时", selection: $console.settings.visionCachePolicy) {
-                    Text("淘汰最久没用的图（LRU）").tag("lru")
-                    Text("淘汰最早放入的图（FIFO）").tag("fifo")
-                }.disabled(console.settings.visionCacheMiB == 0)
-                Text("默认 256 MiB，0 关闭。应用并重启后生效。")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            box(console.presetAvailable ? "SSD 缓存" : "读入与 SSD 缓存") {
-                if !console.presetAvailable {
-                    prefillPrecisionOptions(automatic: "自动")
-                }
-                pathField("SSD 缓存目录，留空即关", $console.settings.spillPath)
-                if !console.settings.spillPath.isEmpty {
-                    if console.selectedPort != Console.primaryPort {
-                        Text("本实例把缓存保存到该目录下的 inferd-\(console.selectedPort)。")
+                    if flashNext && console.settings.draftMode == "dflash" {
+                        Text("这版 inferd 的 Flash-Next 支持内置 MTP。外置 DFlash 适用于兼容的模型，例如 Qwen 27B。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
-                    integer("SSD 上限（GiB）", $console.settings.spillGiB)
-                    Toggle("保留跨重启恢复", isOn: $console.settings.persist)
                 }
-                Text("Flash-Next 当前只支持内存缓存。")
-                    .font(.caption).foregroundStyle(.secondary)
             }
+            if glm {
+                box("上下文与调度") {
+                    integer("每路上下文上限", $console.settings.context)
+                    integer("同时处理的请求", $console.settings.agents)
+                    Text("上游默认 4 路 × 20,480 token。当前版本由 GLM 引擎自行分配缓存与步长。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                qwenSettings(defaultBudget: defaultBudget, flashNext: flashNext)
+            }
+            gpuBudgetView
             box("采样与思考") {
                 HStack {
                     TextField("Temperature", text: $console.settings.temperature)
                     TextField("Top P", text: $console.settings.topP)
                     TextField("Top K", text: $console.settings.topK)
                 }.textFieldStyle(.roundedBorder)
-                Picker("默认思考", selection: $console.settings.thinking) {
-                    Text("按模型").tag("auto"); Text("关").tag("none"); Text("低").tag("low")
-                    Text("中").tag("medium"); Text("极高").tag("xhigh")
+                if !glm {
+                    Picker("默认思考", selection: $console.settings.thinking) {
+                        Text("按模型").tag("auto"); Text("关").tag("none"); Text("低").tag("low")
+                        Text("中").tag("medium"); Text("极高").tag("xhigh")
+                    }
                 }
                 Text("客户端传入的值优先。留空时，inferd 温度用 0.7，Top P 和 Top K 采用权重提供的默认值，思考按对话模板。")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }.task(id: model) {
-            let budget = await Task.detached { Self.checkpointQSABudget(model) }.value
-            if !Task.isCancelled { qsaCheckpoint = (model, budget) }
+            let features = await Task.detached { Self.checkpointFeatures(model) }.value
+            if !Task.isCancelled { checkpoint = (model, features.budget, features.glm) }
+        }
+    }
+
+    @ViewBuilder
+    func qwenSettings(defaultBudget: Int?, flashNext: Bool) -> some View {
+        if console.presetAvailable {
+            presetOptions(flashNext: flashNext)
+        }
+        box("上下文与调度") {
+            integer("每路上下文上限", $console.settings.context)
+            if let defaultBudget {
+                let selectedBudget = Binding<Int?>(get: {
+                    let value = console.settings.qsaBudget
+                    return value == defaultBudget ? nil : value
+                }, set: { console.settings.qsaBudget = $0 })
+                Picker("QSA 注意力预算", selection: selectedBudget) {
+                    Text("按模型（\(defaultBudget)）").tag(nil as Int?)
+                    ForEach([2048, 4096, 8192].filter {
+                        $0 != defaultBudget && ($0 <= console.qsaBudgetLimit || $0 == console.settings.qsaBudget)
+                    }, id: \.self) { budget in
+                        Text(budget == 2048 ? "2048" : "\(budget)（实验）").tag(Optional(budget))
+                            .disabled(budget > console.qsaBudgetLimit)
+                    }
+                }.disabled(console.qsaBudgetLimit == 0)
+                Text(console.qsaBudgetLimit >= 8192
+                     ? "每组 4 token。预算越高，长上下文时可读取更多历史。重启所选实例后生效。"
+                     : "重新编译 inferd 引擎即可使用全部 QSA 档位。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            integer("同时处理的请求", $console.settings.agents)
+            kvPoolOptions
+            if !console.presetAvailable {
+                kvPrecisionOption
+                Text("同样的缓存池，8-bit 能保留更多上下文。应用并重启所选实例后生效。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            integer("基础调度步长（token）", $console.settings.step)
+            if console.presetAvailable {
+                scheduleOptions(flashNext: flashNext)
+            }
+            integer("内存快照数", $console.settings.snapshots)
+        }
+        box("图片与视觉缓存") {
+            integer("单次请求图片上限", $console.settings.imageMaxCount)
+            Text("历史截图也计入单次请求上限。")
+                .font(.caption).foregroundStyle(.secondary)
+            integer("视觉缓存上限（MiB）", $console.settings.visionCacheMiB)
+            Picker("视觉缓存满时", selection: $console.settings.visionCachePolicy) {
+                Text("淘汰最久没用的图（LRU）").tag("lru")
+                Text("淘汰最早放入的图（FIFO）").tag("fifo")
+            }.disabled(console.settings.visionCacheMiB == 0)
+            Text("默认 256 MiB，0 关闭。应用并重启后生效。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        box(console.presetAvailable ? "SSD 缓存" : "读入与 SSD 缓存") {
+            if !console.presetAvailable {
+                prefillPrecisionOptions(automatic: "自动")
+            }
+            pathField("SSD 缓存目录，留空即关", $console.settings.spillPath)
+            if !console.settings.spillPath.isEmpty {
+                if console.selectedPort != Console.primaryPort {
+                    Text("本实例把缓存保存到该目录下的 inferd-\(console.selectedPort)。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                integer("SSD 上限（GiB）", $console.settings.spillGiB)
+                Toggle("保留跨重启恢复", isOn: $console.settings.persist)
+            }
+            Text("Flash-Next 当前只支持内存缓存。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    var gpuBudgetView: some View {
+        box("整机 GPU 内存") {
+            if let budget = console.metalBudgetGiB {
+                LabeledContent("Metal 推荐工作集", value: "\(number(budget)) GiB")
+            }
+            if let limit = console.wiredLimitMiB {
+                LabeledContent("macOS 上限设置", value: limit == 0 ? "系统自动" : "\(number(Double(limit) / 1024)) GiB")
+                HStack {
+                    Button("恢复自动") { console.command("gpu-auto") }.disabled(limit == 0)
+                    if console.supportsGPU240 {
+                        Button("设为 240 GiB") { console.command("gpu-240") }.disabled(limit == 245_760)
+                    }
+                }.disabled(console.busy).controlSize(.small)
+            }
+            Text("此设置影响整台 Mac，修改须经系统管理员授权。一般保留系统自动，加载模型时仍按内存预算预检。")
+                .font(.caption).foregroundStyle(.secondary)
         }
     }
 
@@ -1269,24 +1343,27 @@ struct Panel: View {
         }.disabled(console.busy)
     }
 
-    nonisolated private static func checkpointQSABudget(_ model: String) -> Int? {
-        guard model.hasPrefix("/") || model.hasPrefix("~/") else { return nil }
+    nonisolated private static func checkpointFeatures(_ model: String) -> (budget: Int?, glm: Bool) {
+        guard model.hasPrefix("/") || model.hasPrefix("~/") else { return (nil, false) }
         let path = URL(fileURLWithPath: (model as NSString).expandingTildeInPath)
             .appending(path: "config.json")
         guard let data = try? Data(contentsOf: path),
-              let config = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+              let config = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return (nil, false) }
+        if config["model_type"] as? String == "glm5_next" { return (nil, true) }
         let text = config["text_config"] as? [String: Any] ?? config
         guard (text["model_type"] as? String)?.hasPrefix("qwen4_exp") == true,
               text["indexer_compress_ratio"] as? Int == 4,
-              text["indexer_head_dim"] as? Int != nil else { return nil }
-        return text["indexer_budget"] as? Int
+              text["indexer_head_dim"] as? Int != nil else { return (nil, false) }
+        return (text["indexer_budget"] as? Int, false)
     }
 
     var cacheView: some View {
         Group {
             box("内存 KV 缓存") {
                 let reading = console.cacheReading
-                if console.model == nil && console.live?.online != true {
+                if console.live?.engineKind == "glm5f" {
+                    Text("GLM 使用独立内存槽，当前引擎未提供分页 KV 用量。").foregroundStyle(.secondary)
+                } else if console.model == nil && console.live?.online != true {
                     Text("等待推理服务就绪").foregroundStyle(.secondary)
                 } else if let c = reading.value {
                     if let lease = c.elastic {
@@ -1346,7 +1423,9 @@ struct Panel: View {
                 if console.model != nil, let budget = console.cacheReading.value?.qsaIndexerBudget {
                     LabeledContent("已应用 QSA 注意力预算", value: "\(budget.formatted()) token")
                 }
-                if let applied = console.applied, console.model != nil {
+                if let applied = console.applied, console.live?.engineKind == "glm5f" {
+                    LabeledContent("应用设置", value: "GLM · \(applied.agents) 路 · \(applied.context.formatted()) token / 路")
+                } else if let applied = console.applied, console.model != nil {
                     if applied.elasticKV == true, let shared = applied.kvShared, let minimum = applied.kvMinimum {
                         let reserve = minimum == 0 ? "一个分配块" : "\(minimum) GiB"
                         LabeledContent("共享 KV", value: "整机 \(shared) GiB · 本实例保留\(reserve)")

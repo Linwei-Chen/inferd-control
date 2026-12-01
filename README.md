@@ -11,6 +11,12 @@ Inferd Control is an independent SwiftUI menu-bar app for [inferd](https://githu
 
 Open **用量** to see completed requests and input, cached input, uncached input, and output tokens. Choose today's usage, the last 7 or 30 calendar days, or all available history for the selected instance or all configured instances. It reads the control panel's existing logs under `~/inference/logs`, including history from stopped instances.
 
+## Version 1.1.20
+
+Select **GLM-5.3-Flash…** and choose a supported MLX checkpoint directory. The app previews the memory estimate and starts inferd 0.5.6’s independent GLM engine, defaulting to four requests and 20,480 tokens per request. It can report HTTP and Decode activity. The GLM engine provides RAM prefix caching with its own slots. MTP, DFlash, shared KV, SSD prefix caching and native Prefill telemetry are unavailable on this path.
+
+**模型与设置 → 整机 GPU 内存** displays Metal’s recommended working set and the macOS override. On 256 GB Macs it offers an administrator-authorized 240 GiB override and a return to automatic. Keep automatic when Metal already reports enough memory. This control affects all GPU applications on the Mac.
+
 ## Version 1.1.19
 
 The shared KV minimum can be set to 0 GiB. Inferd 0.5.6 keeps one allocation extent in this mode.
@@ -55,7 +61,7 @@ The default two-line readout uses a narrower, fixed-width menu item. Hold Comman
 
 ## Install
 
-Inferd Control 1.1.19 supports **inferd 0.5.6** on Apple Silicon. The pairing was verified on macOS 27 with Xcode 27.2.
+Inferd Control supports **inferd 0.5.6** on Apple Silicon. The pairing was verified on macOS 27 with Xcode 27.2.
 
 1. On macOS 27, download the Apple Silicon archive and its checksum. Verify it with `shasum -a 256 -c inferd-0.5.6-macos27-arm64.tar.gz.sha256`, then extract it into `~/.local/opt`. [inferd 0.5.6 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.6)
 
@@ -76,7 +82,7 @@ The matching build installs into `~/.local/opt/inferd-0.5.6-panel`. The app sele
 
 In **模型与设置 → 上下文与调度**, enable **加入共享 KV**. Set the shared total once. Other compatible Qwen instances use it when they join. Each instance defaults to a 2 GiB minimum. A minimum of 0 keeps one allocation extent, and a cap of 0 lets the instance request up to the shared total. Apply the setting to each participating instance. Instances keep separate ports and cache contents. **缓存与日志** shows memory assigned to the shared pool and to the selected instance. [Shared KV guide](https://github.com/Incept5-AI/inferd/blob/v0.5.6/docs/SERVING.md#elastic-kv-several-models-on-one-mac)
 
-For existing Qwen profiles, the app applies the saved numerical preset and KV precision. Use the upstream CLI to start the independent GLM Flash, DeepSeek and Hy4 servers or to load GGUF models directly.
+For existing Qwen profiles, the app applies the saved numerical preset and KV precision. Use the upstream CLI for the independent DeepSeek and Hy4 servers or to load GGUF models directly.
 
 Under **模型与设置 → 上下文与调度 → KV 缓存精度**, choose 8-bit (default) or BF16. Each instance applies its own setting on restart. Gemma 4 uses BF16.
 

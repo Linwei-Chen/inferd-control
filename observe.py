@@ -219,6 +219,7 @@ def main():
                 'vision_cache': vision_cache, 'supports_images': supports_images,
                 'vision_activity': activity,
                 'engine_version': os.environ.get('INFERD_PANEL_ENGINE_VERSION'),
+                'engine_kind': os.environ.get('INFERD_PANEL_ENGINE_KIND'),
                 'decode': window(output, now), 'history': list(history),
                 'decode_average': decode_average(now),
                 'native_prefill': native_prefill,

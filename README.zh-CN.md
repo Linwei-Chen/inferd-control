@@ -4,7 +4,7 @@ Inferd Control 是 [inferd](https://github.com/Incept5-AI/inferd) 的开源 macO
 
 ## 安装
 
-Inferd Control 1.1.19 支持 Apple 芯片 Mac 上的 **inferd 0.5.6**。配套构建已在 macOS 27 和 Xcode 27.2 上验证。
+Inferd Control 支持 Apple 芯片 Mac 上的 **inferd 0.5.6**。配套构建已在 macOS 27 和 Xcode 27.2 上验证。
 
 1. macOS 27 用户下载 Apple Silicon 安装包和校验文件。用 `shasum -a 256 -c inferd-0.5.6-macos27-arm64.tar.gz.sha256` 校验，再解压到 `~/.local/opt`。[inferd 0.5.6 发行页](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.6)
 
@@ -19,7 +19,7 @@ zsh install.sh
 open "$HOME/Applications/Inferd Control.app"
 ```
 
-配套引擎安装到 `~/.local/opt/inferd-0.5.6-panel`，在控制台下次启动实例时使用。已有 0.5.5、0.5.3、0.5.1 和 0.4.5 安装仍可使用。GLM Flash、DeepSeek、Hy4 专用服务和 GGUF 模型可通过上游命令行启动。
+配套引擎安装到 `~/.local/opt/inferd-0.5.6-panel`，在控制台下次启动 Qwen 实例时使用。已有 0.5.5、0.5.3、0.5.1 和 0.4.5 安装仍可使用。DeepSeek、Hy4 专用服务和 GGUF 模型可通过上游命令行启动。
 
 ### inferd 0.5.6 共享 KV
 
@@ -29,6 +29,8 @@ open "$HOME/Applications/Inferd Control.app"
 
 ## 使用
 
+- **1.1.20** 支持 inferd 0.5.6 的 GLM-5.3-Flash 独立引擎。在「模型与设置」点「GLM-5.3-Flash…」选兼容权重目录，再点「预览」查看启动内存估算。默认 4 路，每路 20,480 token。当前 GLM 路径使用独立内存前缀缓存，支持文本、工具调用和 Decode 监控。MTP、DFlash、共享 KV、SSD 前缀缓存和原生 Prefill 进度暂不可用。
+- 「模型与设置 → 整机 GPU 内存」显示当前 Metal 推荐工作集与 macOS 上限。256 GB Mac 可手动设置 240 GiB，也可恢复自动。修改需要系统管理员授权，对整台 Mac 生效。加载 GLM 时会核对所需内存及已运行实例的占用。
 - **1.1.19** 允许共享 KV 的「本实例最低保留」填 0，按引擎允许的最小分配单位运行。
 - **1.1.18** 支持 inferd 0.5.6。新增共享 KV 设置与用量显示，并加入历史 Token 用量统计。
 - **用量**可按当前实例或所有已配置实例查看今天、近 7 天、近 30 天和全部历史。统计已完成请求的次数、输入总量、缓存输入、未命中输入与输出，数据来自 `~/inference/logs` 的已有控制台日志。模型卸载后也能查看日志中的历史用量。

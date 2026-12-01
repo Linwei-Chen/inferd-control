@@ -305,9 +305,42 @@ def flash_checkpoint(model, config):
             or str(config.get('text_config', config).get('model_type', '')).startswith('qwen4_exp'))
 
 
+def glm_startup(values, runner, engine_version, model, config, port):
+    if engine_version != '0.5.6':
+        raise ValueError('控制台的 GLM-5.3-Flash 支持需要 inferd 0.5.6')
+    if values['draftMode'] not in ('auto', 'off') or values.get('elasticKV') or values['spillPath']:
+        raise ValueError('GLM 使用独立缓存。请选择自动或关闭投机解码，关闭共享 KV 和 SSD 缓存')
+    context_limit = config.get('text_config', config).get('max_position_embeddings')
+    if isinstance(context_limit, int) and values['context'] > context_limit:
+        raise ValueError('设置超过 GLM 权重的上下文上限')
+    command = [runner, 'start', '--model', model, '--port', port, '--spill', 'off',
+               '--draft', 'none', '--agents', values['agents'], '--context', values['context']]
+    env = {'PY': str(ROOT / 'python-launcher.sh'), 'INFERD_VENV': str(HOME / '.venvs/inferd-0.5.6'),
+           'INFERD_PANEL_ENGINE_VERSION': engine_version, 'INFERD_PANEL_ENGINE_KIND': 'glm5f',
+           'INFERD_PANEL_PREFILL': '0', 'INFERD_OVER_BUDGET': '0',
+           'INFERD_PANEL_DEFAULTS': json.dumps(request_defaults(values)), 'DRAFT': '', 'SPILL_DIR': ''}
+    preview = run(command + ['--dry-run'], env, timeout=30)
+    engine = next((line for line in required(preview).splitlines() if line.startswith('engine    ')), '')
+    if './build/glm5f_server' not in shlex.split(engine):
+        raise ValueError('inferd 启动器未识别这份 GLM 权重')
+    return command, env, model
+
+
 def startup(values, original=False, *, port=PRIMARY, version=None):
     runner, panel, engine_version = launch_paths(version)
     modern = engine_version != '0.4.5'
+    if not runner.is_file():
+        raise ValueError('请先按 README 安装受支持的 inferd 版本')
+    model = values['model']
+    input_config = {}
+    if model not in {'flash-next', '27b', '27b-8bit'}:
+        model = str(Path(model).expanduser().resolve())
+        config_path = Path(model) / 'config.json'
+        if not config_path.is_file():
+            raise ValueError('模型目录缺少 config.json')
+        input_config = load(config_path, {})
+    if input_config.get('model_type') == 'glm5_next':
+        return glm_startup(values, runner, engine_version, Path(model), input_config, port)
     elastic = values.get('elasticKV', False)
     if elastic and engine_version != '0.5.6':
         raise ValueError('共享 KV 需要 inferd 0.5.6 及配套控制台引擎')
@@ -319,16 +352,6 @@ def startup(values, original=False, *, port=PRIMARY, version=None):
             raise ValueError('调整 QSA 注意力预算需先安装支持 QSA 设置的 inferd 引擎')
         if budget > limit:
             raise ValueError('请重新编译支持 8192 档的 inferd 引擎后再应用')
-    if not runner.is_file():
-        raise ValueError('请先按 README 安装受支持的 inferd 版本')
-    model = values['model']
-    input_config = {}
-    if model not in {'flash-next', '27b', '27b-8bit'}:
-        model = str(Path(model).expanduser().resolve())
-        config_path = Path(model) / 'config.json'
-        if not config_path.is_file():
-            raise ValueError('模型目录缺少 config.json')
-        input_config = load(config_path, {})
     draft = values['draftMode']
     options = [runner, 'start', '--model', model, '--port', port, '--spill', 'off', '--dry-run']
     preview_env = None
@@ -561,13 +584,79 @@ def model_weights_size(target, draft):
     return sum(shard.stat().st_size for path in paths for shard in path.glob('*.safetensors'))
 
 
+def glm_memory_estimate(target, values):
+    # 0.5.6 的 glm5f_server 使用固定槽位。计算每个槽的 MLA 缓存和 KDA 状态，
+    # 再加权重文件大小与官方 run.sh 采用的近似 scratch 成本。
+    config = load(target / 'config.json', {})
+    text = config.get('text_config', config)
+    linear = text.get('linear_attn_config') or {}
+    kda = len(linear.get('kda_layers', []))
+    mla = len(linear.get('full_attn_layers', []))
+    heads, dimension = linear.get('num_heads', 64), linear.get('head_dim', 128)
+    slots = 3 * values['agents'] // 2
+    context = (values['context'] + 255) // 256 * 256
+    kda_bytes = 2 * kda * heads * (128 * 128 * 4 + 3 * 3 * dimension * 2)
+    mla_bytes = mla * context * (512 * 2 + 128 * 2 * 2 + 128 * 2 // 4)
+    return model_weights_size(target, '') + slots * (kda_bytes + mla_bytes) + int((6 + .02 * values['agents']) * 2**30)
+
+
+def sysctl_number(name):
+    return int(required(run(['/usr/sbin/sysctl', '-n', name], timeout=3)).strip())
+
+
+def metal_budget():
+    reported = int(os.environ.get('INFERD_CONTROL_METAL_BYTES', '0'))
+    if reported > 0:
+        return reported
+    wired = sysctl_number('iogpu.wired_limit_mb')
+    return wired * 2**20 if wired else sysctl_number('hw.memsize') - 32 * 2**30
+
+
+def change_gpu_limit(mib):
+    if mib not in (0, 245760):
+        raise ValueError('GPU 上限选项无效')
+    if mib and sysctl_number('hw.memsize') != 256 * 2**30:
+        raise ValueError('240 GiB 档面向 256 GB Mac')
+    if sysctl_number('iogpu.wired_limit_mb') != mib:
+        script = f'do shell script "/usr/sbin/sysctl -w iogpu.wired_limit_mb={mib}" with administrator privileges'
+        required(run(['/usr/bin/osascript', '-e', script], timeout=120))
+    if sysctl_number('iogpu.wired_limit_mb') != mib:
+        raise RuntimeError('macOS 未应用请求的 GPU 上限')
+    return {'message': '已设置整机 GPU 上限为 ' + ('240 GiB' if mib else '系统自动')}
+
+
+def check_metal_headroom(estimate, port, label):
+    budget = metal_budget()
+    used = 0
+    for other in profile_ports():
+        if other == port:
+            continue
+        status = run([LAUNCHER, 'status', other], timeout=6)
+        engine = re.search(r'^inferd\s+([1-9][0-9]*)\s+\(', status.stdout, re.M)
+        if engine:
+            memory = run(['/usr/bin/footprint', '-p', engine[1], '-f', 'bytes', '--noCategories'], timeout=8)
+            footprint = re.search(r'^\s*phys_footprint:\s*([\d,]+)(?:\s+B)?\s*$', memory.stdout, re.M)
+            if not footprint:
+                raise ValueError(f'暂无法取得端口 {other} 引擎的内存用量，请稍后重试')
+            used += int(footprint[1].replace(',', ''))
+    if estimate + used > budget:
+        raise ValueError(f'{label}预计需 {estimate / 2**30:.1f} GiB，其他 Inferd 引擎占 {used / 2**30:.1f} GiB，'
+                         f'Metal 预算为 {budget / 2**30:.1f} GiB。请减少并发或上下文，或先卸载其他模型。')
+
+
 def start_memory_check(target, env, values, port, previous=None):
+    if env.get('INFERD_PANEL_ENGINE_KIND') == 'glm5f':
+        check_metal_headroom(glm_memory_estimate(target, values), port, 'GLM ')
+        return
     if not any(running(other) for other in profile_ports() if other != port):
         return
     weights = model_weights_size(target, env['DRAFT'])
     if not weights:
         return
     estimate = weights + (int(env.get('KV_MIN_GIB', values['kv'])) << 30) + (values['visionCacheMiB'] << 20)
+    if any(other != port and (probe('/_inferd_panel/live', port=other) or {}).get('engine_kind') == 'glm5f'
+           for other in profile_ports()):
+        check_metal_headroom(estimate, port, '该模型')
     if previous:
         try:
             _, current_env, current_path = startup(previous, port=port)
@@ -589,6 +678,7 @@ def start_memory_check(target, env, values, port, previous=None):
 
 def start(values, *, port=PRIMARY, force=False):
     command, env, target = startup(values, port=port)
+    glm = env.get('INFERD_PANEL_ENGINE_KIND') == 'glm5f'
     if values.get('elasticKV'):
         shared, minimum, maximum = elastic_limits(values)
         reserved = minimum
@@ -626,14 +716,15 @@ def start(values, *, port=PRIMARY, force=False):
         quiet(port)
     try:
         started = required(run(command, env))
-        if (values.get('qsaBudget') is not None
+        if (not glm and values.get('qsaBudget') is not None
                 and f'inferd: QSA indexer budget: {values["qsaBudget"]} tokens (override)' not in started.splitlines()):
             raise RuntimeError('inferd 启动后报告的 QSA 预算与配置不符')
         card = http('/v1/models', port=port)['data'][0]
         if card.get('max_model_len') != values['context'] or card.get('root') != target.name:
             raise RuntimeError('inferd 启动后报告的模型或上下文与配置不符')
         monitor = http('/_inferd_panel/live', port=port)
-        if not monitor['online'] or (env['INFERD_PANEL_PREFILL'] == '1' and not monitor.get('native_prefill')):
+        if (not monitor['online'] or (env['INFERD_PANEL_PREFILL'] == '1' and not monitor.get('native_prefill'))
+                or (glm and monitor.get('engine_kind') != 'glm5f')):
             raise RuntimeError('实时监控未连接到引擎')
         if values.get('elasticKV'):
             memory = http('/v1/memory', timeout=7, port=port)
@@ -644,7 +735,7 @@ def start(values, *, port=PRIMARY, force=False):
             if (vision.get('capacity_bytes') != values['visionCacheMiB'] << 20
                     or vision.get('policy') != values['visionCachePolicy']):
                 raise RuntimeError('inferd 未应用预期的视觉缓存设置')
-        effective_precision = '8-bit' if env['KV8'] == '1' else 'bf16'
+        effective_precision = '8-bit' if env.get('KV8') == '1' else 'bf16'
         applied = values | {'kvPrecision': effective_precision}
         if 'INFERD_PRESET' in env:
             applied |= {'preset': env['INFERD_PRESET'], 'prefillStep': int(env['PREFILL_STEP']),
@@ -672,6 +763,12 @@ def main(action, port=PRIMARY):
         profile_state(port)
         values = validate(json.load(sys.stdin))
         command, env, target = startup(values, port=port)
+        if env.get('INFERD_PANEL_ENGINE_KIND') == 'glm5f':
+            memory = glm_memory_estimate(target, values) / 2**30
+            return {'message': f'{target.name} · {base_url(port)}/v1\n'
+                               f'GLM 原生引擎 · {values["agents"]} 路 · 每路 {values["context"]:,} token\n'
+                               f'预计 {memory:.1f} GiB，Metal 推荐预算 {metal_budget() / 2**30:.1f} GiB\n'
+                               '内存前缀缓存 · 无 MTP、DFlash、共享 KV 或 SSD 缓存'}
         draft = env['DRAFT'] or '直接解码'
         if env['MTP'] == '1':
             count = env.get('MTP_K') or os.environ.get('MTP_K') or '3'
@@ -709,6 +806,8 @@ def main(action, port=PRIMARY):
         with (STATE / 'control.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
+                if action in ('gpu-240', 'gpu-auto'):
+                    return change_gpu_limit(245760 if action == 'gpu-240' else 0)
                 if action == 'add':
                     if port in profile_ports():
                         raise ValueError(f'端口 {port} 已有配置')

@@ -26,7 +26,12 @@ class InstanceTests(unittest.TestCase):
         stack.enter_context(patch.multiple(manage, STATE=self.state, SETTINGS=self.settings,
                                            APPLIED=self.applied, PROVIDER=self.provider, RUNNER=runner,
                                            PREFILL_RUNNER=self.root/'no-prefill-runner',
-                                           CURRENT_QSA_PANEL=self.root/'qsa-run.sh'))
+                                           CURRENT_RUNNER=self.root/'current-run.sh',
+                                           CURRENT_PANEL=self.root/'current-panel.sh',
+                                           CURRENT_QSA_PANEL=self.root/'qsa-run.sh',
+                                           RUNNER_053=self.root/'absent-053-run.sh', PANEL_053=self.root/'absent-053-panel.sh',
+                                           RUNNER_055=self.root/'absent-055-run.sh', PANEL_055=self.root/'absent-055-panel.sh',
+                                           RUNNER_056=self.root/'absent-056-run.sh', PANEL_056=self.root/'absent-056-panel.sh'))
         self.running = stack.enter_context(patch.object(manage, 'running', return_value=False))
         self.listening = stack.enter_context(patch.object(manage, 'listening', return_value=False))
         self.read = stack.enter_context(patch.object(manage, 'http'))
@@ -44,6 +49,76 @@ class InstanceTests(unittest.TestCase):
         path.mkdir()
         (path / 'config.json').write_text('{}')
         return path
+
+    def glm_checkpoint(self):
+        target = self.checkpoint('glm')
+        manage.atomic_json(target / 'config.json', {'model_type': 'glm5_next', 'text_config': {
+            'max_position_embeddings': 1048576, 'linear_attn_config': {
+                'kda_layers': list(range(34)), 'full_attn_layers': list(range(34, 45))}}})
+        return target
+
+    def test_glm_routes_to_official_runner_without_qwen_settings(self):
+        self.add()
+        target = self.glm_checkpoint()
+        runner = self.root / 'run.sh'
+        values = manage.validate({'model': str(target), 'context': 20480, 'qsaBudget': 2048})
+        preview = subprocess.CompletedProcess([], 0, f'model     {target}\nengine    ./build/glm5f_server\n', '')
+        with patch.object(manage, 'launch_paths', return_value=(runner, None, '0.5.6')), \
+             patch.object(manage, 'run', return_value=preview) as run:
+            command, env, model = manage.startup(values, port=8301)
+            self.assertEqual(run.call_args.args[0], command + ['--dry-run'])
+            self.assertEqual(model, target)
+            self.assertEqual(command, [runner, 'start', '--model', target, '--port', 8301, '--spill', 'off',
+                                       '--draft', 'none', '--agents', 4, '--context', 20480])
+            self.assertEqual(env['INFERD_PANEL_ENGINE_KIND'], 'glm5f')
+            self.assertNotIn('QSA_INDEXER_BUDGET', env)
+            self.assertNotIn('KV8', env)
+            with self.assertRaisesRegex(ValueError, '关闭共享 KV'):
+                manage.startup(values | {'elasticKV': True}, port=8301)
+            with patch.object(manage, 'metal_budget', return_value=240 << 30), \
+                 patch('sys.stdin', io.StringIO(json.dumps(values))):
+                self.assertIn('Metal 推荐预算 240.0 GiB', manage.main('preview', 8301)['message'])
+
+    def test_glm_budget_counts_other_engines_at_their_actual_footprint(self):
+        self.add()
+        gib = 1 << 30
+        target = self.glm_checkpoint()
+        values = manage.validate({'model': str(target), 'context': 20480})
+        process = subprocess.CompletedProcess([], 0, 'inferd    952 (./build/inferd)\n', '')
+        memory = subprocess.CompletedProcess([], 0, f'    phys_footprint: {143 * gib} B\n', '')
+        with patch.object(manage, 'metal_budget', return_value=240 * gib), \
+             patch.object(manage, 'glm_memory_estimate', return_value=180 * gib), \
+             patch.object(manage, 'run', side_effect=[process, memory]):
+            with self.assertRaisesRegex(ValueError, '143.0 GiB'):
+                manage.start_memory_check(target, {'INFERD_PANEL_ENGINE_KIND': 'glm5f'}, values, 8301)
+
+    def test_glm_start_verifies_engine_before_saving_applied_settings(self):
+        self.add()
+        target = self.glm_checkpoint()
+        values = manage.validate({'model': str(target), 'context': 20480})
+        env = {'INFERD_PANEL_ENGINE_KIND': 'glm5f', 'INFERD_PANEL_PREFILL': '0', 'SPILL_DIR': ''}
+        ok = subprocess.CompletedProcess([], 0, '', '')
+        card = {'data': [{'root': target.name, 'max_model_len': 20480}]}
+        with patch.object(manage, 'startup', return_value=([], env, target)), \
+             patch.object(manage, 'start_memory_check'), patch.object(manage, 'run', return_value=ok):
+            self.read.side_effect = [card, {'online': True, 'engine_kind': 'glm5f', 'supports_images': False}]
+            self.assertIn(target.name, manage.start(values, port=8301))
+            self.assertEqual(manage.profile_state(8301)['applied']['model'], str(target))
+            self.assertEqual(manage.profile_state(8301)['applied']['kvPrecision'], 'bf16')
+            self.read.side_effect = [card, {'online': True, 'engine_kind': None}]
+            with self.assertRaisesRegex(RuntimeError, '实时监控'):
+                manage.start(values, port=8301)
+
+    def test_gpu_setting_is_explicit_and_checks_system_readback(self):
+        ok = subprocess.CompletedProcess([], 0, '', '')
+        with patch.object(manage, 'sysctl_number', side_effect=[256 << 30, 0, 245760]), \
+             patch.object(manage, 'run', return_value=ok) as run:
+            self.assertIn('240 GiB', manage.main('gpu-240')['message'])
+            self.assertIn('iogpu.wired_limit_mb=245760', run.call_args.args[0][-1])
+        with patch.object(manage, 'sysctl_number', side_effect=[245760, 245760]), \
+             patch.object(manage, 'run', return_value=ok):
+            with self.assertRaisesRegex(RuntimeError, '未应用'):
+                manage.main('gpu-auto')
 
     def zcode_template(self):
         provider = {'providerId': 'inferd-local', 'providerName': 'Primary', 'enabled': True,
