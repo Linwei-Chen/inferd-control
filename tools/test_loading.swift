@@ -1,4 +1,4 @@
-// swiftc -D INFERD_CONTROL_TEST -parse-as-library InferdMenu.swift tools/test_loading.swift -o /tmp/inferd-test-loading
+// swiftc -D INFERD_CONTROL_TEST -parse-as-library InferdMenu.swift TokenUsage.swift tools/test_loading.swift -o /tmp/inferd-test-loading
 import Foundation
 
 private struct TestProfile: Encodable {

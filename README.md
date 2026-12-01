@@ -9,6 +9,8 @@ Inferd Control is an independent SwiftUI menu-bar app for [inferd](https://githu
 - Run multiple checkpoints on separate localhost ports, with independent context, concurrency, decoding and cache settings.
 - Optionally sync the local model list to an existing Zcode provider. Other clients can use the localhost OpenAI-compatible endpoint directly.
 
+Open **用量** to see completed requests and input, cached input, uncached input, and output tokens. Choose today's usage, the last 7 or 30 calendar days, or all available history for the selected instance or all configured instances. It reads the control panel's existing logs under `~/inference/logs`, including history from stopped instances.
+
 ## Version 1.1.16
 
 The matching inferd 0.5.5 build supports live Prefill, Decode, and KV and image-cache monitoring. Inferd 0.5.5 fixes a request-delivery stall that could delay concurrent turns with long screenshot histories. [Upstream release notes](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.5)

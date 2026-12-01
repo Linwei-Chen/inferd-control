@@ -25,6 +25,7 @@ open "$HOME/Applications/Inferd Control.app"
 
 ## 使用
 
+- **用量**可按当前实例或所有已配置实例查看今天、近 7 天、近 30 天和全部历史。统计已完成请求的次数、输入总量、缓存输入、未命中输入与输出，数据来自 `~/inference/logs` 的已有控制台日志。模型卸载后也能查看日志中的历史用量。
 - **1.1.16** 支持 inferd 0.5.5，可查看实时 Prefill、Decode、KV 和图片缓存。上游 0.5.5 修复了大量旧截图随历史发送时可能堵住其他请求的问题。[上游发布说明](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.5)
 - **1.1.15** 配套的 inferd 0.5.3 可显示 Qwen 实时 Prefill 和定期更新的 KV 缓存用量。Flash-Next 的 QSA 预算可沿用模型默认值，或手动选择 2048、4096、8192。
 - **1.1.14** 在「模型与设置 → 推理预设与精度」集中显示 `exact`、`fast`、`legacy` 的默认值。可以直接调整 KV 精度、QA8 和 PF8。ATTN_IQ、W4A8、专家预填充和 Flash-Next 专有精度选项显示该预设的行为，实际内核会根据模型、机器及批次选择。调度步长及 QSA 仍在「上下文与调度」。

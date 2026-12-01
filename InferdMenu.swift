@@ -324,6 +324,7 @@ struct ControlOperation {
     @Published private(set) var qsaBudgetLimit = 0
     @Published private(set) var presetAvailable = false
     @Published var tab = "监控"
+    @Published var panelVisible = false
     @Published var confirmation: ControlConfirmation?
     @Published var addingInstance = false
     @Published var newPort = ""
@@ -605,8 +606,19 @@ struct ControlOperation {
 struct Panel: View {
     @ObservedObject var console: Console
     @State private var qsaCheckpoint: (model: String, budget: Int?)?
+    @AppStorage("inferd.usagePeriod") private var usagePeriod = UsagePeriod.today
+    @AppStorage("inferd.usageAllPorts") private var usageAllPorts = false
+    @State private var usageStore = TokenUsageStore()
+    @State private var usage: UsageSnapshot?
+    @State private var usageReadFailed = false
     private static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "未知"
-    let tabs = ["监控", "模型与设置", "缓存与日志", "菜单栏"]
+    let tabs = ["监控", "用量", "模型与设置", "缓存与日志", "菜单栏"]
+
+    private struct UsageQuery: Equatable {
+        let period: UsagePeriod
+        let ports: Set<Int>
+        let visible: Bool
+    }
 
     private func number(_ n: Double?) -> String {
         n.map { $0.formatted(.number.precision(.fractionLength(1))) } ?? "—"
@@ -622,6 +634,7 @@ struct Panel: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     switch console.tab {
+                    case "用量": usageView
                     case "模型与设置":
                         settingsView.disabled(console.settingsDisabled)
                         settingsActions
@@ -660,6 +673,72 @@ struct Panel: View {
             }.controlSize(.small).disabled(console.confirmation != nil)
         }
         .padding(16).frame(width: 480, height: 600)
+    }
+
+    private var usageView: some View {
+        let ports = usageAllPorts ? Set(console.instances.map(\.port)) : [console.selectedPort]
+        let query = UsageQuery(period: usagePeriod, ports: ports,
+                               visible: console.panelVisible)
+        return VStack(alignment: .leading, spacing: 12) {
+            Picker("统计范围", selection: $usagePeriod) {
+                ForEach(UsagePeriod.allCases, id: \.self) { Text($0.title).tag($0) }
+            }.pickerStyle(.segmented).labelsHidden()
+            Picker("实例范围", selection: $usageAllPorts) {
+                Text("当前实例").tag(false)
+                Text("全部实例").tag(true)
+            }.pickerStyle(.segmented).labelsHidden()
+            if let usage, !usage.models.isEmpty {
+                box("Token 用量") {
+                    Text(usage.totals.tokens.formatted())
+                        .font(.title2.weight(.semibold).monospacedDigit())
+                    usageRows(usage.totals)
+                }
+                ForEach(usage.models) { model in
+                    box(model.id.model ?? "未记录模型") {
+                        Text("端口 \(String(model.id.port))")
+                            .font(.caption).foregroundStyle(.secondary)
+                        usageRows(model.totals)
+                    }
+                }
+                Text("统计已完成请求。缓存输入已计入输入总量。更新于 \(usage.updatedAt.formatted(date: .omitted, time: .standard))")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if usageReadFailed {
+                Text("暂时无法读取用量日志。")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if usage != nil {
+                Text("这个时间范围内暂无已完成请求。")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                ProgressView("正在读取用量").controlSize(.small)
+            }
+        }.task(id: query) {
+            guard query.visible else { return }
+            usage = nil
+            usageReadFailed = false
+            while !Task.isCancelled {
+                do {
+                    let next = try await usageStore.snapshot(period: query.period, ports: query.ports)
+                    guard !Task.isCancelled else { return }
+                    usage = next
+                    usageReadFailed = false
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    usage = nil
+                    usageReadFailed = true
+                }
+                try? await Task.sleep(for: .seconds(15))
+            }
+        }
+    }
+
+    private func usageRows(_ totals: UsageTotals) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            LabeledContent("请求次数", value: totals.requests.formatted())
+            LabeledContent("输入总量", value: totals.input.formatted())
+            LabeledContent("缓存输入", value: totals.cached.formatted())
+            LabeledContent("未命中输入", value: totals.uncached.formatted())
+            LabeledContent("输出", value: totals.output.formatted())
+        }.font(.caption.monospacedDigit())
     }
 
     private var instancePicker: some View {
@@ -1352,6 +1431,7 @@ private struct StatusReadout: View, Equatable {
     }
 
     func popoverDidShow(_ notification: Notification) {
+        console.panelVisible = true
         popover.contentViewController?.view.window?.makeKey()
         outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
@@ -1370,6 +1450,7 @@ private struct StatusReadout: View, Equatable {
     }
 
     func popoverWillClose(_ notification: Notification) {
+        console.panelVisible = false
         console.confirmation = nil
         console.addingInstance = false
     }

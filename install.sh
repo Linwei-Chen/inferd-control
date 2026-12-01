@@ -9,7 +9,7 @@ app="$stage/Inferd Control.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$stage/modules"
 cp "$src/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
 /usr/bin/swiftc -O -parse-as-library -module-cache-path "$stage/modules" \
-  "$src/InferdMenu.swift" -o "$app/Contents/MacOS/InferdControl"
+  "$src/InferdMenu.swift" "$src/TokenUsage.swift" -o "$app/Contents/MacOS/InferdControl"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -21,8 +21,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
     <key>CFBundleIconFile</key><string>AppIcon.icns</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>1.1.16</string>
-    <key>CFBundleVersion</key><string>19</string>
+    <key>CFBundleShortVersionString</key><string>1.1.17</string>
+    <key>CFBundleVersion</key><string>20</string>
     <key>LSMinimumSystemVersion</key><string>15.0</string>
     <key>LSUIElement</key><true/>
 </dict></plist>
