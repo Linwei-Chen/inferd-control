@@ -55,10 +55,10 @@ struct Saved: Decodable {
     let presetAvailable: Bool?
     let elasticKVAvailable: Bool?
 }
-struct Reply: Decodable { let message: String?; let error: String? }
+struct Reply: Decodable { let message: String?; let error: String?; let busy: Bool? }
 struct Models: Decodable { let data: [ModelCard] }
 struct Health: Decodable { let ok: Bool }
-struct ModelCard: Decodable {
+struct ModelCard: Decodable, Equatable {
     let id: String
     let root: String
     let ownedBy: String?
@@ -174,6 +174,7 @@ struct KVSample: Decodable {
     let stats: Cache
 
     var capturedAt: Date { Date(timeIntervalSince1970: capturedAtMs / 1000) }
+    func isFresh(at now: Date = .now) -> Bool { now.timeIntervalSince(capturedAt) <= 6 }
 }
 
 struct CacheReading {
@@ -309,7 +310,7 @@ struct ControlOperation {
     let startedAt = Date()
 
     var changesInstances: Bool { action == "add" || action == "remove" }
-    var appliesSettings: Bool { action == "apply" || action == "force-apply" }
+    var appliesSettings: Bool { action == "apply" || action == "force-apply" || action == "wait-and-apply" }
     var status: String? {
         if appliesSettings { return "加载中" }
         if action == "stop" || action == "force-stop" { return "卸载中" }
@@ -339,6 +340,7 @@ struct ControlOperation {
     @Published private(set) var cacheReading = CacheReading()
     @Published private(set) var selecting = true
     @Published private(set) var operation: ControlOperation?
+    @Published private(set) var waitingForIdle = false
     @Published var message = ""
     @Published var isError = false
     @Published private(set) var qsaBudgetLimit = 0
@@ -355,6 +357,7 @@ struct ControlOperation {
     }
     private var loop: Task<Void, Never>?
     private var cacheLoop: Task<Void, Never>?
+    private var idleWait: Task<Void, Error>?
     private var selectionVersion = 0
     private var settingsReadVersion = 0
     private var drafts: [Int: Settings] = [:]
@@ -362,6 +365,7 @@ struct ControlOperation {
     private let preferences: UserDefaults
     private let portPreference = "inferd.selectedPort"
     private let metalDevice = MTLCreateSystemDefaultDevice()
+    private let idleRetryInterval: Duration
     var busy: Bool { selecting || operation != nil }
     var canSelectPort: Bool { !selecting && operation?.changesInstances != true }
     var settingsDisabled: Bool { selecting || operation?.port == selectedPort }
@@ -395,10 +399,11 @@ struct ControlOperation {
         return URLSession(configuration: configuration)
     }()
 
-    init(helperScript: URL? = nil, preferences: UserDefaults = .standard) {
+    init(helperScript: URL? = nil, preferences: UserDefaults = .standard, idleRetryInterval: Duration = .seconds(5)) {
         self.helperScript = helperScript ?? FileManager.default.homeDirectoryForCurrentUser
             .appending(path: "Library/Application Support/InferdMenu/bin/manage.py")
         self.preferences = preferences
+        self.idleRetryInterval = idleRetryInterval
         loop = Task { [weak self] in
             guard let self else { return }
             do {
@@ -417,7 +422,7 @@ struct ControlOperation {
             selecting = false
             var count = 0
             while !Task.isCancelled {
-                await self.refresh(full: count % 3 == 0)
+                await self.refresh(full: count % (panelVisible ? 3 : 15) == 0)
                 count += 1
                 try? await Task.sleep(for: .seconds(1))
             }
@@ -440,12 +445,14 @@ struct ControlOperation {
         cacheLoop = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                if live?.kvSample == nil && live?.engineKind != "glm5f" {
+                var delay: Duration = .seconds(3)
+                if live?.kvSample?.isFresh() != true && live?.engineKind != "glm5f" {
                     let cache = await fetch("/v1/cache", port: port, as: Cache.self, using: cacheClient)
                     guard !Task.isCancelled else { return }
-                    if live?.kvSample == nil { cacheReading.record(cache) }
+                    if live?.kvSample?.isFresh() != true { cacheReading.record(cache) }
+                    if cache == nil { delay = .seconds(10) }
                 }
-                try? await Task.sleep(for: .seconds(3))
+                try? await Task.sleep(for: delay)
             }
         }
     }
@@ -480,20 +487,23 @@ struct ControlOperation {
             async let others = otherOnlinePorts(instances.map(\.port).filter { $0 != port })
             let (modelList, isHealthy, siblingPorts) = await (models, health, others)
             guard version == selectionVersion else { return }
-            model = isHealthy?.ok == true ? modelList?.data.first(where: { $0.ownedBy == "inferd" }) : nil
-            onlinePorts = model == nil ? siblingPorts : siblingPorts.union([port])
+            let nextModel = isHealthy?.ok == true ? modelList?.data.first(where: { $0.ownedBy == "inferd" }) : nil
+            if model != nextModel { model = nextModel }
+            let nextOnline = nextModel == nil ? siblingPorts : siblingPorts.union([port])
+            if onlinePorts != nextOnline { onlinePorts = nextOnline }
         }
         let value = await current
         if version == selectionVersion {
             live = value
-            if let sample = value?.kvSample, cacheReading.updatedAt != sample.capturedAt {
+            if let sample = value?.kvSample, sample.isFresh(),
+               cacheReading.updatedAt.map({ $0 < sample.capturedAt }) ?? true {
                 cacheReading.record(sample.stats, at: sample.capturedAt)
             }
         }
     }
 
     var cacheStatsStale: Bool {
-        cacheReading.stale(after: live?.kvSample == nil ? 12 : 6)
+        cacheReading.stale(after: live?.kvSample?.isFresh() == true ? 6 : 12)
     }
 
     private func helper(_ action: String, port: Int, input: Settings? = nil) async throws -> Data {
@@ -591,8 +601,7 @@ struct ControlOperation {
         Task {
             defer { operation = nil }
             do {
-                let data = try await helper(action, port: port, input: input)
-                let result = try JSONDecoder().decode(Reply.self, from: data)
+                let result = try await commandReply(action, port: port, input: input)
                 message = result.error ?? result.message ?? "已完成"
                 isError = result.error != nil
                 if action == "gpu-240" || action == "gpu-auto" { wiredLimitMiB = Self.readGPUOverride() }
@@ -614,12 +623,34 @@ struct ControlOperation {
                     try await loadSettings(selectedPort, updateForm: port == selectedPort)
                 }
                 await refresh(full: true)
+            } catch is CancellationError {
+                message = "已取消等待重启"
             } catch {
                 message = error.localizedDescription
                 isError = true
             }
         }
     }
+
+    private func commandReply(_ action: String, port: Int, input: Settings?) async throws -> Reply {
+        let wait = action == "wait-and-apply"
+        let deadline = ContinuousClock.now + .seconds(3600)
+        while true {
+            let data = try await helper(wait ? "apply" : action, port: port, input: input)
+            let result = try JSONDecoder().decode(Reply.self, from: data)
+            guard wait, result.busy == true, ContinuousClock.now < deadline else { return result }
+            waitingForIdle = true
+            let sleep = Task { try await Task.sleep(for: idleRetryInterval) }
+            idleWait = sleep
+            defer {
+                idleWait = nil
+                waitingForIdle = false
+            }
+            try await sleep.value
+        }
+    }
+
+    func cancelIdleWait() { idleWait?.cancel() }
 
     func pickFolder(into path: Binding<String>) {
         let panel = NSOpenPanel()
@@ -695,9 +726,15 @@ struct Panel: View {
             if let operation = console.operation {
                 TimelineView(.periodic(from: operation.startedAt, by: 1)) { clock in
                     let seconds = max(0, Int(clock.date.timeIntervalSince(operation.startedAt)))
-                    Text("\(operation.message) · \(seconds) 秒")
-                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                        .lineLimit(2)
+                    HStack {
+                        let activity = console.waitingForIdle ? "等待端口 \(operation.port) 空闲" : operation.message
+                        Text("\(activity) · \(seconds) 秒")
+                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            .lineLimit(2)
+                        if console.waitingForIdle {
+                            Button("取消等待") { console.cancelIdleWait() }.controlSize(.small)
+                        }
+                    }
                 }
             } else if !console.message.isEmpty {
                 Text(console.message).font(.caption).textSelection(.enabled)
@@ -848,7 +885,7 @@ struct Panel: View {
                     Button("空闲卸载") { confirm("stop") }
                     Button("强制卸载", role: .destructive) { confirm("force-stop") }
                 case .restart:
-                    Button("空闲时重启") { confirm("apply") }
+                    Button("空闲时重启") { confirm("wait-and-apply") }
                     Button("强制重启", role: .destructive) { confirm("force-apply") }
                 case .remove:
                     Button("移除设置", role: .destructive) { confirm("remove") }

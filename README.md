@@ -11,6 +11,15 @@ Inferd Control is an independent SwiftUI menu-bar app for [inferd](https://githu
 
 Open **用量** to see completed requests and input, cached input, uncached input, and output tokens. Choose today's usage, the last 7 or 30 calendar days, or all available history for the selected instance or all configured instances. It reads the control panel's existing logs under `~/inference/logs`, including history from stopped instances.
 
+## Version 1.1.21
+
+- An idle restart retries until the selected instance has no active requests. Cancel the wait from the panel before loading begins.
+- Failed drain requests release their lease. The updated frontend also expires a lease automatically if the app or helper exits.
+- GLM checks system memory before loading and engine allocation after warm-up. Zcode sync offers the GLM checkpoint's Low, High and Max reasoning levels.
+- Stale KV samples fall back to a direct cache refresh. Usage logging runs off the inference event loop. Settings, applied settings and the shared KV total are committed atomically.
+
+Install the new app to update the UI and management helper. The lease timeout and asynchronous logging take effect per instance the next time it starts. The first settings write migrates the original files into `profiles.json` in Application Support. The previous files remain as a pre-migration backup.
+
 ## Version 1.1.20
 
 Select **GLM-5.3-Flash…** and choose a supported MLX checkpoint directory. The app previews the memory estimate and starts inferd 0.5.6’s independent GLM engine, defaulting to four requests and 20,480 tokens per request. It can report HTTP and Decode activity. The GLM engine provides RAM prefix caching with its own slots. MTP, DFlash, shared KV, SSD prefix caching and native Prefill telemetry are unavailable on this path.
@@ -67,7 +76,7 @@ Inferd Control supports **inferd 0.5.6** on Apple Silicon. The pairing was verif
 
    For other macOS versions, follow the upstream requirements and source packaging instructions for the `v0.5.6` tag. The installed engine should have `run.sh` and `build/BUILD-INFO` under `~/.local/opt/inferd-0.5.6`. [Upstream source build instructions](https://github.com/Incept5-AI/inferd/blob/v0.5.6/README.md#building-from-source)
 2. From `~/.local/opt/inferd-0.5.6`, run `zsh install.sh --venv "$HOME/.venvs/inferd-0.5.6"`. Add `--model 27b` to get the default 27B checkpoint, or choose an existing compatible checkpoint in the app. Image input may also require `torchvision` matching PyTorch in this environment. Keeping this environment separate preserves the previous install for rollback.
-3. Download and extract the Inferd Control 1.1.19 source archive. Run the commands below from the extracted directory. [Inferd Control 1.1.19 release](https://github.com/Linwei-Chen/inferd-control/releases/tag/v1.1.19)
+3. Download and extract the Inferd Control 1.1.21 source archive. Run the commands below from the extracted directory. [Inferd Control 1.1.21 release](https://github.com/Linwei-Chen/inferd-control/releases/tag/v1.1.21)
 
 ```zsh
 curl -fL https://github.com/Incept5-AI/inferd/archive/46ecfc12c73e6860e8908c68ca5a0a3e85a24242.tar.gz -o inferd-v0.5.6-source.tar.gz
@@ -108,7 +117,7 @@ Each process has its own cache contents and settings. Participating Qwen instanc
 
 ```zsh
 python3 -m pip install numpy
-python3 -m unittest -v test_instances test_vision_feature_cache
+python3 -m unittest -v test_instances test_observe test_vision_feature_cache
 swiftc -typecheck -parse-as-library InferdMenu.swift TokenUsage.swift
 swiftc -D INFERD_CONTROL_TEST -parse-as-library InferdMenu.swift TokenUsage.swift tools/test_loading.swift -o /tmp/inferd-test-loading
 /tmp/inferd-test-loading

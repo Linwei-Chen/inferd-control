@@ -56,6 +56,9 @@ private enum Timeout: Error {
             with (root / 'commands').open('a') as log:
                 log.write(f'{action} {port}\n')
             values = json.load(sys.stdin)
+            if (root / 'busy').exists():
+                print(json.dumps({'error': '模拟活动请求', 'busy': True}))
+                sys.exit(1)
             for _ in range(250):
                 if (root / 'proceed').exists():
                     break
@@ -72,7 +75,7 @@ private enum Timeout: Error {
             print(json.dumps({'message': f'已启动 {port}'}))
         """#.write(to: helper, atomically: true, encoding: .utf8)
 
-        let console = Console(helperScript: helper, preferences: preferences)
+        let console = Console(helperScript: helper, preferences: preferences, idleRetryInterval: .seconds(1))
         try await waitFor { !console.selecting }
         precondition(console.settings.model == "flash-next")
         console.settings.temperature = "0.6"
@@ -110,6 +113,32 @@ private enum Timeout: Error {
         precondition(console.settings.temperature == "0.4" && console.applied?.temperature == "0.6")
         let commands = try String(contentsOf: root.appending(path: "commands"), encoding: .utf8)
         precondition(commands == "apply \(primary)\napply \(primary)\n")
-        print("后台加载回归通过：切实例、保留草稿、拒绝重复操作、成功与失败恢复")
+
+        try FileManager.default.removeItem(at: root.appending(path: "fail"))
+        let busy = root.appending(path: "busy")
+        try Data().write(to: busy)
+        console.settings.temperature = "0.9"
+        console.command("wait-and-apply")
+        try await waitFor { console.waitingForIdle }
+        console.cancelIdleWait()
+        try await waitFor { !console.busy }
+        precondition(!console.isError && console.message == "已取消等待重启")
+        precondition(console.applied?.temperature == "0.6")
+
+        console.command("wait-and-apply")
+        try await waitFor { console.waitingForIdle }
+        try FileManager.default.removeItem(at: busy)
+        try await waitFor { !console.busy }
+        precondition(!console.isError && console.applied?.temperature == "0.9")
+        let retried = try String(contentsOf: root.appending(path: "commands"), encoding: .utf8)
+        precondition(retried == String(repeating: "apply \(primary)\n", count: 5))
+
+        let cache = Cache(running: 0, waiting: 0, kvBlocks: 10, kvRunning: 0, kvCachedOnly: 0,
+                          kvPinned: 0, preempted: 0, blockTokens: 64, snapshots: 0,
+                          qsaIndexerBudget: nil, elastic: nil)
+        let sample = KVSample(capturedAtMs: 100_000, stats: cache)
+        precondition(sample.isFresh(at: Date(timeIntervalSince1970: 105)))
+        precondition(!sample.isFresh(at: Date(timeIntervalSince1970: 107)))
+        print("后台加载回归通过：切实例、保留草稿、失败恢复、取消等待、空闲重启、KV 快照过期")
     }
 }

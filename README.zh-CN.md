@@ -10,7 +10,7 @@ Inferd Control 支持 Apple 芯片 Mac 上的 **inferd 0.5.6**。配套构建已
 
    使用其他 macOS 版本时，按上游 `v0.5.6` 标签的系统要求和源码打包步骤操作。安装完后，`~/.local/opt/inferd-0.5.6` 下应有 `run.sh` 和 `build/BUILD-INFO`。[上游源码构建说明](https://github.com/Incept5-AI/inferd/blob/v0.5.6/README.md#building-from-source)
 2. 进入 `~/.local/opt/inferd-0.5.6`，执行 `zsh install.sh --venv "$HOME/.venvs/inferd-0.5.6"`。如果要下载默认 27B 模型，加 `--model 27b`。已有兼容模型可在控制台选择目录。使用图片输入时，可能需要在这个环境里安装与 PyTorch 匹配的 `torchvision`。单独安装 Python 环境，方便回退到旧版。
-3. 下载并解压 Inferd Control 1.1.19 源码，在解压目录运行以下命令。[Inferd Control 1.1.19 发行页](https://github.com/Linwei-Chen/inferd-control/releases/tag/v1.1.19)
+3. 下载并解压 Inferd Control 1.1.21 源码，在解压目录运行以下命令。[Inferd Control 1.1.21 发行页](https://github.com/Linwei-Chen/inferd-control/releases/tag/v1.1.21)
 
 ```zsh
 curl -fL https://github.com/Incept5-AI/inferd/archive/46ecfc12c73e6860e8908c68ca5a0a3e85a24242.tar.gz -o inferd-v0.5.6-source.tar.gz
@@ -29,6 +29,8 @@ open "$HOME/Applications/Inferd Control.app"
 
 ## 使用
 
+- **1.1.21** 修复排空超时后服务拒绝新请求的问题。「空闲时重启」会继续等待，可在实际加载前取消。KV 快照过期时会重新查询，统计日志改为后台写入。GLM 启动前核对系统余量，预热后核对实际分配。同步到 Zcode 时提供适用于 GLM 的低、高和极高三档。
+- 安装新版即更新菜单栏和管理助手。排空自动过期与后台日志会在每个实例下次启动时生效。首次保存会把设置、已应用配置和共享 KV 总额一起写入 Application Support 下的 `profiles.json`，原设置文件作为迁移前备份保留。
 - **1.1.20** 支持 inferd 0.5.6 的 GLM-5.3-Flash 独立引擎。在「模型与设置」点「GLM-5.3-Flash…」选兼容权重目录，再点「预览」查看启动内存估算。默认 4 路，每路 20,480 token。当前 GLM 路径使用独立内存前缀缓存，支持文本、工具调用和 Decode 监控。MTP、DFlash、共享 KV、SSD 前缀缓存和原生 Prefill 进度暂不可用。
 - 「模型与设置 → 整机 GPU 内存」显示当前 Metal 推荐工作集与 macOS 上限。256 GB Mac 可手动设置 240 GiB，也可恢复自动。修改需要系统管理员授权，对整台 Mac 生效。加载 GLM 时会核对所需内存及已运行实例的占用。
 - **1.1.19** 允许共享 KV 的「本实例最低保留」填 0，按引擎允许的最小分配单位运行。

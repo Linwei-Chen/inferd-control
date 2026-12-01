@@ -1,6 +1,7 @@
 """在用户会话中管理本机 inferd 服务和对应的 Zcode 模型。"""
 
 import copy
+from contextlib import contextmanager, nullcontext, suppress
 from datetime import datetime
 import fcntl
 import json
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from uuid import uuid4
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
@@ -53,21 +55,26 @@ class Busy(Exception):
 
 
 def atomic_json(path, obj, mode=0o600):
-    with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=path.parent, delete=False) as fd:
-        temp = Path(fd.name)
-        json.dump(obj, fd, ensure_ascii=False, indent=2)
-        fd.write('\n')
-        fd.flush()
-        os.fsync(fd.fileno())
+    temp = None
     try:
+        with tempfile.NamedTemporaryFile('w', encoding='utf-8', dir=path.parent, delete=False) as fd:
+            temp = Path(fd.name)
+            json.dump(obj, fd, ensure_ascii=False, indent=2)
+            fd.write('\n')
+            fd.flush()
+            os.fsync(fd.fileno())
         temp.chmod(mode)
         temp.replace(path)
     finally:
-        temp.unlink(missing_ok=True)
+        if temp is not None:
+            temp.unlink(missing_ok=True)
 
 
 def load(path, default):
-    return json.loads(path.read_text()) if path.exists() else default
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return default
 
 
 def base_url(port):
@@ -81,46 +88,44 @@ def read_port(value):
     return int(value)
 
 
-def profile_path(port):
-    return STATE / 'instances' / f'{port}.json'
-
-
-def profile_ports():
-    ports = {PRIMARY}
+def profiles():
+    current = load(STATE / 'profiles.json', None)
+    if current is not None:
+        return current
+    entries = {str(PRIMARY): {'settings': load(SETTINGS, {}), 'applied': load(APPLIED, None)}}
     for path in (STATE / 'instances').glob('*.json'):
         if re.fullmatch(r'[1-9][0-9]{3,4}', path.stem) and 1024 <= int(path.stem) <= 65535:
-            ports.add(int(path.stem))
-    return sorted(ports)
+            entry = load(path, None)
+            if entry is not None and path.stem != str(PRIMARY):
+                entries[path.stem] = entry
+    return {'ports': entries, 'shared': load(STATE / 'kv-shared.json', None)}
 
 
-def profile_state(port):
-    if port == PRIMARY:
-        saved, applied = load(SETTINGS, {}), load(APPLIED, None)
-    else:
-        profile = load(profile_path(port), None)
-        if profile is None:
-            raise ValueError(f'实例 {port} 不存在')
-        saved, applied = profile['settings'], profile.get('applied')
-    shared = load(STATE / 'kv-shared.json', None)
-    return {'settings': DEFAULT | saved | {'kvShared': shared},
+def profile_ports(current=None):
+    return sorted(map(int, (profiles() if current is None else current)['ports']))
+
+
+def profile_state(port, current=None):
+    current = profiles() if current is None else current
+    entry = current['ports'].get(str(port))
+    if entry is None:
+        raise ValueError(f'实例 {port} 不存在')
+    applied = entry.get('applied')
+    return {'settings': DEFAULT | entry['settings'] | {'kvShared': current['shared']},
             'applied': None if applied is None else DEFAULT | applied}
 
 
-def save_profile(port, settings, applied, *, started=False):
+def save_profile(port, settings, applied):
+    current = profiles()
     if settings.get('elasticKV'):
-        shared, _, _ = elastic_limits(settings)
-        atomic_json(STATE / 'kv-shared.json', shared)
+        current['shared'], _, _ = elastic_limits(settings, current['shared'])
     settings = {key: value for key, value in settings.items() if key != 'kvShared'}
-    if port == PRIMARY:
-        if started:
-            atomic_json(APPLIED, applied)
-        atomic_json(SETTINGS, settings)
-    else:
-        atomic_json(profile_path(port), {'settings': settings, 'applied': applied})
+    current['ports'][str(port)] = {'settings': settings, 'applied': applied}
+    atomic_json(STATE / 'profiles.json', current)
 
 
-def http(path, post=False, timeout=4, *, port=PRIMARY):
-    request = Request(base_url(port) + path, data=b'' if post else None)
+def http(path, post=False, timeout=4, *, port=PRIMARY, headers=None):
+    request = Request(base_url(port) + path, data=b'' if post else None, headers=headers or {})
     with urlopen(request, timeout=timeout) as reply:
         return json.load(reply)
 
@@ -207,8 +212,8 @@ def validate(user):
     return values
 
 
-def elastic_limits(values):
-    shared = values.get('kvShared') or load(STATE / 'kv-shared.json', None) or values['kv']
+def elastic_limits(values, saved_total=None):
+    shared = values.get('kvShared') or saved_total or profiles()['shared'] or values['kv']
     minimum = values.get('kvMinimum')
     if minimum is None:
         minimum = min(2, shared)
@@ -475,23 +480,42 @@ def stale_frontend(port, *, force=False):
     return True
 
 
+def release_drain(port, headers):
+    with suppress(OSError, ValueError):
+        http('/_inferd_panel/resume', post=True, timeout=2, port=port, headers=headers)
+
+
+@contextmanager
 def quiet(port):
     if not probe('/health', port=port):
         raise Busy(f'端口 {port} 的进程仍在启动或尚未就绪')
+    headers = {'X-Inferd-Drain-ID': uuid4().hex}
+    acquired = False
     try:
-        http('/_inferd_panel/drain', post=True, port=port)
-        return
+        http('/_inferd_panel/drain', post=True, port=port, headers=headers)
+        acquired = True
     except HTTPError as error:
         if error.code == 409:
             raise Busy(f'端口 {port} 仍有 Agent 请求，请等空闲') from None
         if error.code != 404:
+            release_drain(port, headers)
             raise
-    # 旧版前端没有排空接口时，连续观察该端口的活动请求。
-    for _ in range(3):
-        cache = probe('/v1/cache', port=port)
-        if cache is None or cache.get('running') or cache.get('waiting'):
-            raise Busy(f'端口 {port} 仍有 Agent 请求，请等空闲')
-        time.sleep(1)
+    except (OSError, ValueError):
+        # 响应未送达时，后端仍可能已经执行了排空。
+        release_drain(port, headers)
+        raise
+    if not acquired:
+        # 旧版前端没有排空接口时，连续观察该端口的活动请求。
+        for _ in range(3):
+            cache = probe('/v1/cache', port=port)
+            if cache is None or cache.get('running') or cache.get('waiting'):
+                raise Busy(f'端口 {port} 仍有 Agent 请求，请等空闲')
+            time.sleep(1)
+    try:
+        yield
+    finally:
+        if acquired:
+            release_drain(port, headers)
 
 
 def sync_zcode(port=PRIMARY):
@@ -537,7 +561,8 @@ def sync_zcode(port=PRIMARY):
         ids[:] = listed
     else:
         ids[:] = listed + [model_id for model_id in ids if model_id not in listed]
-    supports_images = (probe('/_inferd_panel/live', port=port) or {}).get('supports_images')
+    live = probe('/_inferd_panel/live', port=port) or {}
+    supports_images = live.get('supports_images')
     for card in cards:
         model_id, context = card['id'], card['max_model_len']
         existing = next((p for p in rows if p['providerId'] == name and p['modelId'] == model_id), None)
@@ -551,6 +576,11 @@ def sync_zcode(port=PRIMARY):
         if isinstance(supports_images, bool):
             properties.setdefault('inputFormat', {})['supportsImage'] = supports_images
         existing['config']['optionSpecs']['maxOutputTokens']['max'] = min(32768, context // 2)
+        if live.get('engine_kind') == 'glm5f':
+            existing['config']['optionSpecs']['reasoningLevel'] = {
+                'values': ['low', 'high', 'xhigh'],
+                'map': '{"enable_thinking": true, "reasoning_effort": reasoningLevel}',
+            }
 
     message = f'Zcode 已同步 {official_id} · {port} · {cards[0]["max_model_len"]:,} token'
     if document == json.loads(old):
@@ -569,13 +599,14 @@ def sync_zcode(port=PRIMARY):
 
 def state(port):
     instances = []
-    for number in profile_ports():
-        entry = profile_state(number)
+    current = profiles()
+    for number in profile_ports(current):
+        entry = profile_state(number, current)
         instances.append({'port': number, 'model': entry['settings']['model'],
                           'appliedModel': entry['applied']['model'] if entry['applied'] else None})
     budget_limit = qsa_budget_limit()
     version = launch_paths()[2]
-    return {**profile_state(port), 'instances': instances, 'qsaEngineAvailable': budget_limit > 0,
+    return {**profile_state(port, current), 'instances': instances, 'qsaEngineAvailable': budget_limit > 0,
             'qsaBudgetLimit': budget_limit, 'presetAvailable': version != '0.4.5', 'elasticKVAvailable': version == '0.5.6'}
 
 
@@ -625,28 +656,73 @@ def change_gpu_limit(mib):
     return {'message': '已设置整机 GPU 上限为 ' + ('240 GiB' if mib else '系统自动')}
 
 
+def engine_status(port):
+    return run([LAUNCHER, 'status', port], timeout=6).stdout
+
+
+def process_footprint(pid, port):
+    memory = run(['/usr/bin/footprint', '-p', pid, '-f', 'bytes', '--noCategories'], timeout=8)
+    footprint = re.search(r'^\s*phys_footprint:\s*([\d,]+)(?:\s+B)?\s*$', memory.stdout, re.M)
+    if not footprint:
+        raise ValueError(f'暂无法取得端口 {port} 的进程内存用量，请稍后重试')
+    return int(footprint[1].replace(',', ''))
+
+
+def native_footprint(port, status):
+    engine = re.search(r'^inferd\s+([1-9][0-9]*)\s+\(', status, re.M)
+    return process_footprint(engine[1], port) if engine else 0
+
+
 def check_metal_headroom(estimate, port, label):
     budget = metal_budget()
-    used = 0
-    for other in profile_ports():
-        if other == port:
-            continue
-        status = run([LAUNCHER, 'status', other], timeout=6)
-        engine = re.search(r'^inferd\s+([1-9][0-9]*)\s+\(', status.stdout, re.M)
-        if engine:
-            memory = run(['/usr/bin/footprint', '-p', engine[1], '-f', 'bytes', '--noCategories'], timeout=8)
-            footprint = re.search(r'^\s*phys_footprint:\s*([\d,]+)(?:\s+B)?\s*$', memory.stdout, re.M)
-            if not footprint:
-                raise ValueError(f'暂无法取得端口 {other} 引擎的内存用量，请稍后重试')
-            used += int(footprint[1].replace(',', ''))
+    used = sum(native_footprint(other, engine_status(other)) for other in profile_ports() if other != port)
     if estimate + used > budget:
         raise ValueError(f'{label}预计需 {estimate / 2**30:.1f} GiB，其他 Inferd 引擎占 {used / 2**30:.1f} GiB，'
                          f'Metal 预算为 {budget / 2**30:.1f} GiB。请减少并发或上下文，或先卸载其他模型。')
 
 
+def system_headroom():
+    stats = required(run(['/usr/bin/vm_stat'], timeout=3))
+    page_size = re.search(r'page size of (\d+) bytes', stats)
+    pages = {field: int(value) for field, value in re.findall(r'^([\w -]+):\s+(\d+)\.', stats, re.M)}
+    if not page_size or 'Pages free' not in pages:
+        raise RuntimeError('无法读取系统可用内存，请稍后重试')
+    # 活动和已锁页不可当作余量。只把空闲、推测读取和可能回收的非活动文件页计入。
+    available = (pages['Pages free'] + pages.get('Pages speculative', 0)
+                 + min(pages.get('Pages inactive', 0), pages.get('File-backed pages', 0)))
+    return available * int(page_size[1])
+
+
+def verify_glm_allocation(started, port):
+    report = re.search(r'^glm5f_server: loaded .*?; ([\d.]+) GiB allocated \(budget ([\d.]+)\)', started, re.M)
+    if not report:
+        raise RuntimeError('GLM 引擎未报告实际分配与 Metal 预算')
+    allocated, budget = map(float, report.groups())
+    warm = re.search(r'^glm5f_server: step scratch pre-sized: .*?; ([\d.]+) GiB allocated$', started, re.M)
+    if warm:
+        allocated = max(allocated, float(warm[1]))
+    if allocated > budget:
+        raise RuntimeError(f'GLM 实际分配 {allocated:.1f} GiB，超过引擎报告的 {budget:.1f} GiB Metal 预算')
+    actual = native_footprint(port, engine_status(port))
+    if not actual:
+        raise RuntimeError('无法核对 GLM 引擎预热后的内存占用')
+    check_metal_headroom(max(actual, int(allocated * 2**30)), port, 'GLM 实际')
+
+
 def start_memory_check(target, env, values, port, previous=None):
     if env.get('INFERD_PANEL_ENGINE_KIND') == 'glm5f':
-        check_metal_headroom(glm_memory_estimate(target, values), port, 'GLM ')
+        estimate = glm_memory_estimate(target, values)
+        check_metal_headroom(estimate, port, 'GLM ')
+        available = system_headroom()
+        if previous is not None:
+            status = engine_status(port)
+            available += native_footprint(port, status)
+            frontend = re.search(r'^front end\s+([1-9][0-9]*)\s+\(', status, re.M)
+            if frontend:
+                available += process_footprint(frontend[1], port)
+        if estimate > available:
+            raise ValueError(f'GLM 预计需 {estimate / 2**30:.1f} GiB，系统估算可回收或可用 '
+                             f'{available / 2**30:.1f} GiB。请释放其他应用的内存。')
         return
     if not any(running(other) for other in profile_ports() if other != port):
         return
@@ -712,46 +788,47 @@ def start(values, *, port=PRIMARY, force=False):
         spill.mkdir(exist_ok=True)
     if force:
         env['STOP_WAIT'] = '1'
-    elif online:
-        quiet(port)
-    try:
-        started = required(run(command, env))
-        if (not glm and values.get('qsaBudget') is not None
-                and f'inferd: QSA indexer budget: {values["qsaBudget"]} tokens (override)' not in started.splitlines()):
-            raise RuntimeError('inferd 启动后报告的 QSA 预算与配置不符')
-        card = http('/v1/models', port=port)['data'][0]
-        if card.get('max_model_len') != values['context'] or card.get('root') != target.name:
-            raise RuntimeError('inferd 启动后报告的模型或上下文与配置不符')
-        monitor = http('/_inferd_panel/live', port=port)
-        if (not monitor['online'] or (env['INFERD_PANEL_PREFILL'] == '1' and not monitor.get('native_prefill'))
-                or (glm and monitor.get('engine_kind') != 'glm5f')):
-            raise RuntimeError('实时监控未连接到引擎')
-        if values.get('elasticKV'):
-            memory = http('/v1/memory', timeout=7, port=port)
-            if not elastic_lease_matches(memory, shared, minimum, maximum):
-                raise RuntimeError('inferd 实际报告的共享 KV 额度与设置不符')
-        if monitor.get('supports_images', True) and (command[0].parent / 'frontend' / 'vision_feature_cache.py').is_file():
-            vision = monitor.get('vision_cache') or {}
-            if (vision.get('capacity_bytes') != values['visionCacheMiB'] << 20
-                    or vision.get('policy') != values['visionCachePolicy']):
-                raise RuntimeError('inferd 未应用预期的视觉缓存设置')
-        effective_precision = '8-bit' if env.get('KV8') == '1' else 'bf16'
-        applied = values | {'kvPrecision': effective_precision}
-        if 'INFERD_PRESET' in env:
-            applied |= {'preset': env['INFERD_PRESET'], 'prefillStep': int(env['PREFILL_STEP']),
-                        'prefillPrio': int(env['PREFILL_PRIO']) if 'PREFILL_PRIO' in env else None}
-        save_profile(port, values, applied, started=True)
-    except Exception as error:
+    with quiet(port) if online and not force else nullcontext():
         try:
-            if online and previous:
-                previous_engine = {'version': restore_version} if restore_version else {}
-                restore, restore_env, _ = startup(previous, original=True, port=port, **previous_engine)
-                required(run(restore, restore_env))
-            else:
-                required(run([LAUNCHER, 'stop', port]))
-        except Exception as failure:
-            raise RuntimeError(f'{error}\n端口 {port} 的恢复操作也失败：{failure}') from error
-        raise
+            started = required(run(command, env))
+            if glm:
+                verify_glm_allocation(started, port)
+            if (not glm and values.get('qsaBudget') is not None
+                    and f'inferd: QSA indexer budget: {values["qsaBudget"]} tokens (override)' not in started.splitlines()):
+                raise RuntimeError('inferd 启动后报告的 QSA 预算与配置不符')
+            card = http('/v1/models', port=port)['data'][0]
+            if card.get('max_model_len') != values['context'] or card.get('root') != target.name:
+                raise RuntimeError('inferd 启动后报告的模型或上下文与配置不符')
+            monitor = http('/_inferd_panel/live', port=port)
+            if (not monitor['online'] or (env['INFERD_PANEL_PREFILL'] == '1' and not monitor.get('native_prefill'))
+                    or (glm and monitor.get('engine_kind') != 'glm5f')):
+                raise RuntimeError('实时监控未连接到引擎')
+            if values.get('elasticKV'):
+                memory = http('/v1/memory', timeout=7, port=port)
+                if not elastic_lease_matches(memory, shared, minimum, maximum):
+                    raise RuntimeError('inferd 实际报告的共享 KV 额度与设置不符')
+            if monitor.get('supports_images', True) and (command[0].parent / 'frontend' / 'vision_feature_cache.py').is_file():
+                vision = monitor.get('vision_cache') or {}
+                if (vision.get('capacity_bytes') != values['visionCacheMiB'] << 20
+                        or vision.get('policy') != values['visionCachePolicy']):
+                    raise RuntimeError('inferd 未应用预期的视觉缓存设置')
+            effective_precision = '8-bit' if env.get('KV8') == '1' else 'bf16'
+            applied = values | {'kvPrecision': effective_precision}
+            if 'INFERD_PRESET' in env:
+                applied |= {'preset': env['INFERD_PRESET'], 'prefillStep': int(env['PREFILL_STEP']),
+                            'prefillPrio': int(env['PREFILL_PRIO']) if 'PREFILL_PRIO' in env else None}
+            save_profile(port, values, applied)
+        except Exception as error:
+            try:
+                if online and previous:
+                    previous_engine = {'version': restore_version} if restore_version else {}
+                    restore, restore_env, _ = startup(previous, original=True, port=port, **previous_engine)
+                    required(run(restore, restore_env))
+                else:
+                    required(run([LAUNCHER, 'stop', port]))
+            except Exception as failure:
+                raise RuntimeError(f'{error}\n端口 {port} 的恢复操作也失败：{failure}') from error
+            raise
     return f'inferd 已启动 · {target.name} · {base_url(port)}/v1'
 
 
@@ -813,8 +890,6 @@ def main(action, port=PRIMARY):
                         raise ValueError(f'端口 {port} 已有配置')
                     if listening(port) or running(port):
                         raise ValueError(f'端口 {port} 已被占用，请换一个端口')
-                    path = profile_path(port)
-                    path.parent.mkdir(mode=0o700, exist_ok=True)
                     defaults = DEFAULT | {'model': '27b', 'agents': 2, 'context': 32768, 'kv': 4, 'snapshots': 8}
                     save_profile(port, defaults, None)
                     return {'message': f'已添加实例 {port}，选择模型后即可启动'}
@@ -827,23 +902,19 @@ def main(action, port=PRIMARY):
                         raise ValueError('默认实例 8300 始终保留')
                     if running(port) or listening(port):
                         raise Busy(f'请先停止端口 {port} 的实例')
-                    profile_path(port).unlink()
+                    current = profiles()
+                    del current['ports'][str(port)]
+                    atomic_json(STATE / 'profiles.json', current)
                     return {'message': f'已移除实例 {port} 的设置'}
                 if values is not None:
                     return {'message': start(values, port=port, force=action == 'force-apply')}
                 if action in {'stop', 'force-stop'}:
                     force = action == 'force-stop'
-                    if running(port):
-                        if not force:
-                            quiet(port)
-                    elif listening(port) and not stale_frontend(port, force=force):
+                    online = running(port)
+                    if not online and listening(port) and not stale_frontend(port, force=force):
                         raise ValueError(f'端口 {port} 不属于控制台管理的 inferd')
-                    try:
+                    with quiet(port) if online and not force else nullcontext():
                         required(run([LAUNCHER, 'stop', port], {'STOP_WAIT': '1'} if force else None))
-                    except Exception:
-                        if not force and probe('/_inferd_panel/live', port=port):
-                            http('/_inferd_panel/resume', post=True, port=port)
-                        raise
                     if force and listening(port):
                         raise RuntimeError(f'端口 {port} 仍有监听进程，请核对端口占用情况')
                     return {'message': f'端口 {port} 的 inferd 已停止，模型已卸载'}
@@ -860,5 +931,5 @@ if __name__ == '__main__':
     try:
         print(json.dumps(main(sys.argv[1], read_port(sys.argv[2]) if len(sys.argv) > 2 else PRIMARY), ensure_ascii=False))
     except (OSError, ValueError, RuntimeError, Busy, KeyError, TypeError, IndexError, StopIteration, subprocess.SubprocessError) as error:
-        print(json.dumps({'error': str(error) or type(error).__name__}, ensure_ascii=False))
+        print(json.dumps({'error': str(error) or type(error).__name__, 'busy': isinstance(error, Busy)}, ensure_ascii=False))
         sys.exit(1)

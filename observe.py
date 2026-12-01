@@ -8,8 +8,67 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+from queue import Empty, Full, Queue
 import sys
+from threading import Event, Thread
 import time
+
+
+class DrainLease:
+    def __init__(self, seconds=60):
+        self.seconds = seconds
+        self.owner = None
+        self.until = 0
+
+    @property
+    def active(self):
+        return time.monotonic() < self.until
+
+    def acquire(self, owner):
+        if self.active and self.owner != owner:
+            return False
+        self.owner, self.until = owner, time.monotonic() + self.seconds
+        return True
+
+    def release(self, owner):
+        if self.owner == owner:
+            self.owner, self.until = None, 0
+
+
+class MeasurementWriter:
+    def __init__(self, capacity=1024):
+        self.records = Queue(maxsize=capacity)
+        self.closing = Event()
+        self.dropped = 0
+        self.failed = 0
+        self.worker = Thread(target=self.write, name='inferd-usage-log', daemon=True)
+        self.worker.start()
+
+    def enqueue(self, filename, row):
+        try:
+            self.records.put_nowait((filename, row))
+        except Full:
+            self.dropped += 1
+
+    def write(self):
+        while True:
+            try:
+                filename, row = self.records.get(timeout=0.1)
+            except Empty:
+                if self.closing.is_set():
+                    return
+                continue
+            try:
+                with os.fdopen(os.open(filename, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600), 'a') as out:
+                    out.write(json.dumps(row) + '\n')
+            except OSError:
+                self.failed += 1
+            finally:
+                self.records.task_done()
+
+    def close(self):
+        self.closing.set()
+        self.worker.join(timeout=2)
 
 
 def main():
@@ -53,23 +112,20 @@ def main():
     decoder_count, decode_total, decode_elapsed, decode_started = 0, 0, 0., 0.
     native_prefill = os.environ.get('INFERD_PANEL_PREFILL') == '1'
     active_http = 0
-    draining = False
+    drain = DrainLease()
     kv_sample = None
     pump = server.Engine.pump
     submit, release = server.Engine.submit, server.Engine.release
     next_event, read_json = server.next_event, server.read_json
     defaults = json.loads(os.environ.get('INFERD_PANEL_DEFAULTS', '{}'))
+    measurements = MeasurementWriter()
 
     def save_measurement(row):
         now = datetime.now().astimezone()
         directory = Path.home() / 'inference/logs'
         suffix = '' if port == 8300 else f'-{port}'
         filename = directory / f'prefill{suffix}-{now:%Y-%m-%d}.jsonl'
-        try:
-            with os.fdopen(os.open(filename, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600), 'a') as out:
-                out.write(json.dumps({'at': now.isoformat(), 'model': model, **row}) + '\n')
-        except OSError as error:
-            print(f'inferd panel: cannot write Prefill log: {error}', file=sys.stderr)
+        measurements.enqueue(filename, {'at': now.isoformat(), 'model': model, **row})
 
     def decode_average(now):
         elapsed = decode_elapsed + (now - decode_started if decoder_count else 0.)
@@ -214,7 +270,8 @@ def main():
         activity = vision_activity.snapshot() if vision_activity is not None else None
         if upstream_vision_monitor is not None and supports_images:
             vision_cache, activity = upstream_vision_monitor.snapshot()
-        return {'online': server.engine.alive, 'active_http': active_http, 'draining': draining,
+        return {'online': server.engine.alive, 'active_http': active_http, 'draining': drain.active,
+                'usage_log_dropped': measurements.dropped, 'usage_log_failed': measurements.failed,
                 'kv_sample': kv_sample,
                 'vision_cache': vision_cache, 'supports_images': supports_images,
                 'vision_activity': activity,
@@ -236,17 +293,14 @@ def main():
                              for r in requests.values()]}
 
     @server.app.post('/_inferd_panel/drain')
-    async def begin_drain():
-        nonlocal draining
-        if active_http or requests:
+    async def begin_drain(request: server.Request):
+        if active_http or requests or not drain.acquire(request.headers.get('X-Inferd-Drain-ID')):
             return server.JSONResponse({'error': '仍有请求，请等待空闲'}, status_code=409)
-        draining = True
         return {'ok': True}
 
     @server.app.post('/_inferd_panel/resume')
-    async def resume():
-        nonlocal draining
-        draining = False
+    async def resume(request: server.Request):
+        drain.release(request.headers.get('X-Inferd-Drain-ID'))
         return {'ok': True}
 
     class MeasureHTTP:
@@ -257,7 +311,7 @@ def main():
             nonlocal active_http
             track = (scope['type'] == 'http' and scope['method'] in {'POST', 'DELETE', 'PUT', 'PATCH'}
                      and scope['path'].startswith('/v1/'))
-            if track and draining:
+            if track and drain.active:
                 response = server.JSONResponse({'error': {'message': 'inferd 正在切换，请稍后重试'}},
                                                status_code=503, headers={'Retry-After': '5'})
                 return await response(scope, receive, send)
@@ -274,8 +328,11 @@ def main():
     server.Engine.release = observed_release
     server.next_event = observed_event
     server.read_json = with_defaults
-    server.uvicorn.run(server.Guard(MeasureHTTP(server.app)), host=server.args.host,
-                       port=server.args.port, log_level='warning')
+    try:
+        server.uvicorn.run(server.Guard(MeasureHTTP(server.app)), host=server.args.host,
+                           port=server.args.port, log_level='warning')
+    finally:
+        measurements.close()
 
 
 if __name__ == '__main__':

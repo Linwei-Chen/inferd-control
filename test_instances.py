@@ -97,10 +97,13 @@ class InstanceTests(unittest.TestCase):
         target = self.glm_checkpoint()
         values = manage.validate({'model': str(target), 'context': 20480})
         env = {'INFERD_PANEL_ENGINE_KIND': 'glm5f', 'INFERD_PANEL_PREFILL': '0', 'SPILL_DIR': ''}
-        ok = subprocess.CompletedProcess([], 0, '', '')
+        ok = subprocess.CompletedProcess([], 0,
+            'glm5f_server: loaded in 26 s; 45 layers resident; 174.0 GiB allocated (budget 240.0)\n', '')
         card = {'data': [{'root': target.name, 'max_model_len': 20480}]}
         with patch.object(manage, 'startup', return_value=([], env, target)), \
-             patch.object(manage, 'start_memory_check'), patch.object(manage, 'run', return_value=ok):
+             patch.object(manage, 'start_memory_check'), patch.object(manage, 'run', return_value=ok), \
+             patch.object(manage, 'engine_status'), patch.object(manage, 'native_footprint', return_value=175 << 30), \
+             patch.object(manage, 'check_metal_headroom'):
             self.read.side_effect = [card, {'online': True, 'engine_kind': 'glm5f', 'supports_images': False}]
             self.assertIn(target.name, manage.start(values, port=8301))
             self.assertEqual(manage.profile_state(8301)['applied']['model'], str(target))
@@ -108,6 +111,42 @@ class InstanceTests(unittest.TestCase):
             self.read.side_effect = [card, {'online': True, 'engine_kind': None}]
             with self.assertRaisesRegex(RuntimeError, '实时监控'):
                 manage.start(values, port=8301)
+
+    def test_glm_checks_allocations_after_scratch_warmup_before_saving(self):
+        self.add()
+        target = self.glm_checkpoint()
+        settings = manage.validate({'model': str(target), 'context': 20480})
+        env = {'INFERD_PANEL_ENGINE_KIND': 'glm5f', 'SPILL_DIR': ''}
+        start_result = subprocess.CompletedProcess([], 0,
+            'glm5f_server: loaded in 26 s; 45 layers resident; 183.0 GiB allocated (budget 240.0)\n'
+            'glm5f_server: step scratch pre-sized: 67.00 GiB in 1 buffers (4 warm-up steps); 250.0 GiB allocated\n', '')
+        with patch.object(manage, 'startup', return_value=([target / 'run.sh'], env, target)), \
+             patch.object(manage, 'start_memory_check'), patch.object(manage, 'run', return_value=start_result) as run:
+            with self.assertRaisesRegex(RuntimeError, '250.0 GiB.*240.0 GiB'):
+                manage.start(settings, port=8301)
+        self.assertIsNone(manage.profile_state(8301)['applied'])
+        self.assertEqual(run.call_args.args[0][1:], ['stop', 8301])
+        self.read.assert_not_called()
+
+    def test_glm_system_headroom_is_checked_even_without_other_profiles(self):
+        target = self.glm_checkpoint()
+        gib = 1 << 30
+        with patch.object(manage, 'glm_memory_estimate', return_value=183 * gib), \
+             patch.object(manage, 'check_metal_headroom'), patch.object(manage, 'system_headroom', return_value=100*gib):
+            with self.assertRaisesRegex(ValueError, '100.0 GiB'):
+                manage.start_memory_check(target, {'INFERD_PANEL_ENGINE_KIND': 'glm5f'}, manage.DEFAULT, 8300)
+
+    def test_vm_stat_estimate_omits_wired_and_active_pages(self):
+        stats = subprocess.CompletedProcess([], 0, '''Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                       100.
+Pages active:                     700.
+Pages inactive:                    40.
+Pages speculative:                 50.
+Pages wired down:                 800.
+File-backed pages:                 30.
+''', '')
+        with patch.object(manage, 'run', return_value=stats):
+            self.assertEqual(manage.system_headroom(), 180 * 16384)
 
     def test_gpu_setting_is_explicit_and_checks_system_readback(self):
         ok = subprocess.CompletedProcess([], 0, '', '')
@@ -176,8 +215,8 @@ class InstanceTests(unittest.TestCase):
         self.add()
         self.save(8300, kv=28, elasticKV=True)
         self.save(8301, kv=4, elasticKV=True)
-        self.assertEqual(manage.load(self.state / 'kv-shared.json', None), 28)
-        self.assertNotIn('kvShared', manage.load(manage.profile_path(8301), {})['settings'])
+        self.assertEqual(manage.profiles()['shared'], 28)
+        self.assertNotIn('kvShared', manage.profiles()['ports']['8301']['settings'])
         target = self.checkpoint('dense')
         manage.atomic_json(target / 'config.json', {'model_type': 'qwen3_8'})
         preview = subprocess.CompletedProcess([], 0, f'model     {target}\nengine    ./build/inferd MTP=0\n', '')
@@ -200,7 +239,7 @@ class InstanceTests(unittest.TestCase):
     def test_running_peer_protects_the_total_and_minimums(self):
         self.add()
         primary = manage.DEFAULT | {'elasticKV': True, 'kvShared': 28, 'kvMinimum': 22}
-        manage.save_profile(8300, primary, primary, started=True)
+        manage.save_profile(8300, primary, primary)
         self.running.side_effect = lambda port: port == 8300
         with patch.object(manage, 'startup', return_value=([], {}, self.root)):
             with self.assertRaisesRegex(ValueError, '端口 8300 正使用 28 GiB'):
@@ -370,7 +409,7 @@ class InstanceTests(unittest.TestCase):
         self.add()
         target = self.checkpoint('dense')
         previous = manage.profile_state(8300)['settings']
-        manage.save_profile(8300, previous, previous, started=True)
+        manage.save_profile(8300, previous, previous)
         values = manage.validate({'model': str(target), 'kvPrecision': 'bf16'})
         preview = subprocess.CompletedProcess([], 0, f'model     {target}\nengine    MTP=0\n', '')
         started = subprocess.CompletedProcess([], 0, 'inferd: bf16 KV', '')
@@ -502,6 +541,19 @@ class InstanceTests(unittest.TestCase):
             manage.sync_zcode(8301)
         self.assertEqual(original, self.provider.read_bytes())
 
+    def test_zcode_glm_sync_replaces_qwen_reasoning_options(self):
+        self.add()
+        self.zcode_template()
+        self.running.return_value = True
+        self.read.return_value = {'data': [{'id': 'glm', 'max_model_len': 20480}]}
+        self.probe.return_value = {'engine_kind': 'glm5f', 'supports_images': False}
+        manage.sync_zcode(8301)
+        model_rules = manage.load(self.provider, {})['config']['modelConfigRules']['providerModelRules']
+        glm = next(rule['config'] for rule in model_rules if rule['modelId'] == 'glm')
+        self.assertEqual(glm['optionSpecs']['reasoningLevel']['values'], ['low', 'high', 'xhigh'])
+        self.assertEqual(glm['properties']['contextWindow'], 20480)
+        self.assertFalse(glm['properties']['inputFormat']['supportsImage'])
+
     def test_27b_mtp_head_is_not_supported_by_installed_engine(self):
         target = self.checkpoint('dense')
         manage.atomic_json(target/'config.json', {'text_config': {'model_type': 'qwen3_5_text',
@@ -536,12 +588,37 @@ class InstanceTests(unittest.TestCase):
         self.probe.return_value = {'ok': True}
         with patch.object(manage, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')) as run:
             manage.main('stop', 8301)
-        self.read.assert_called_once_with('/_inferd_panel/drain', post=True, port=8301)
+        drain, resume = self.read.call_args_list
+        self.assertEqual((drain.args[0], resume.args[0]), ('/_inferd_panel/drain', '/_inferd_panel/resume'))
+        self.assertEqual(drain.kwargs['headers'], resume.kwargs['headers'])
+        self.assertEqual((drain.kwargs['port'], resume.kwargs['port']), (8301, 8301))
         self.assertEqual(run.call_args.args[0][1:], ['stop', 8301])
         self.read.side_effect = HTTPError('http://127.0.0.1:8301', 409, 'busy', {}, None)
         with patch.object(manage, 'run') as run, self.assertRaises(manage.Busy):
             manage.main('stop', 8301)
         run.assert_not_called()
+
+    def test_drain_timeout_releases_same_lease_and_does_not_stop_engine(self):
+        self.running.return_value = True
+        self.probe.return_value = {'ok': True}
+        self.read.side_effect = [TimeoutError('排空应答超时'), {'ok': True}]
+        with patch.object(manage, 'run') as run, self.assertRaises(TimeoutError):
+            manage.main('stop')
+        run.assert_not_called()
+        drain, resume = self.read.call_args_list
+        self.assertEqual((drain.args[0], resume.args[0]), ('/_inferd_panel/drain', '/_inferd_panel/resume'))
+        self.assertEqual(drain.kwargs['headers'], resume.kwargs['headers'])
+
+    def test_failed_profile_save_keeps_settings_applied_and_shared_total(self):
+        self.state.mkdir()
+        old = manage.DEFAULT | {'elasticKV': True, 'kvShared': 24, 'model': '27b'}
+        manage.save_profile(8300, old, old)
+        new = old | {'kvShared': 28, 'model': 'flash-next'}
+        before = (self.state / 'profiles.json').read_bytes()
+        with patch.object(manage.os, 'fsync', side_effect=OSError('模拟写盘失败')), self.assertRaises(OSError):
+            manage.save_profile(8300, new, new)
+        self.assertEqual((self.state / 'profiles.json').read_bytes(), before)
+        self.assertEqual({p.name for p in self.state.iterdir()}, {'profiles.json'})
 
     def test_force_stop_skips_drain_and_passes_short_grace_for_one_port(self):
         self.add()
@@ -578,7 +655,7 @@ class InstanceTests(unittest.TestCase):
         self.add()
         target = self.checkpoint('dense')
         previous = manage.profile_state(8301)['settings']
-        manage.save_profile(8301, previous, previous, started=True)
+        manage.save_profile(8301, previous, previous)
         requested = previous | {'kv': 6}
         self.running.side_effect = lambda port: port == 8301
         env = {'DRAFT': '', 'SPILL_DIR': '', 'INFERD_PANEL_PREFILL': '0'}
