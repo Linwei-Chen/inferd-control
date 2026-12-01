@@ -206,6 +206,18 @@ class InstanceTests(unittest.TestCase):
             self.assertEqual(command[0], manage.CURRENT_RUNNER)
             self.assertEqual(env['INFERD_PANEL_ENGINE_VERSION'], '0.5.1')
 
+    def test_055_requires_the_matching_panel_and_can_restore_053(self):
+        old_runner, old_panel = self.root / 'old-run.sh', self.root / 'old-panel.sh'
+        new_runner, new_panel = self.root / 'new-run.sh', self.root / 'new-panel.sh'
+        for path in (old_runner, old_panel, new_runner):
+            path.touch()
+        with patch.multiple(manage, RUNNER_053=old_runner, PANEL_053=old_panel,
+                            RUNNER_055=new_runner, PANEL_055=new_panel):
+            self.assertEqual(manage.launch_paths(), (old_runner, old_panel, '0.5.3'))
+            new_panel.touch()
+            self.assertEqual(manage.launch_paths(), (new_runner, new_panel, '0.5.5'))
+            self.assertEqual(manage.launch_paths('0.5.3'), (old_runner, old_panel, '0.5.3'))
+
     def test_apply_records_kv_precision_only_for_selected_port(self):
         self.add()
         target = self.checkpoint('dense')

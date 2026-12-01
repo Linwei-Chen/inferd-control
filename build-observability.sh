@@ -15,6 +15,11 @@ case "$version" in
         suffix=panel
         qsa_patch=native-qsa-budget-053.patch
         ;;
+    0.5.5)
+        commit=f03b2d1efdd10c1b13c92755d0f310937365f8e8
+        suffix=panel
+        qsa_patch=native-qsa-budget-053.patch
+        ;;
     *)
         print -u2 -- "不支持的 inferd 版本：$version"
         exit 2

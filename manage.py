@@ -29,9 +29,11 @@ CURRENT_PANEL = HOME / '.local/opt/inferd-0.5.1-panel/run.sh'
 CURRENT_QSA_PANEL = HOME / '.local/opt/inferd-0.5.1-panel-qsa/run.sh'
 RUNNER_053 = HOME / '.local/opt/inferd-0.5.3/run.sh'
 PANEL_053 = HOME / '.local/opt/inferd-0.5.3-panel/run.sh'
+RUNNER_055 = HOME / '.local/opt/inferd-0.5.5/run.sh'
+PANEL_055 = HOME / '.local/opt/inferd-0.5.5-panel/run.sh'
 RUNNER, PREFILL_RUNNER = ((CURRENT_RUNNER, CURRENT_PANEL) if CURRENT_RUNNER.is_file()
                           else (LEGACY_RUNNER, LEGACY_PANEL))
-LAUNCHER = RUNNER_053 if RUNNER_053.is_file() else RUNNER
+LAUNCHER = next((path for path in (RUNNER_055, RUNNER_053) if path.is_file()), RUNNER)
 PROVIDER = HOME / '.zcode/v2/provider_config.json'
 PRIMARY = 8300
 FLASH = 'Qwen3.8-Flash-Next-oQ4e-mtp'
@@ -234,6 +236,8 @@ def spill_directory(values, port):
 
 def launch_paths(version=None):
     """只有新版监控构建已准备好时，才把新版作为界面默认。"""
+    if version == '0.5.5' or (version is None and RUNNER_055.is_file() and PANEL_055.is_file()):
+        return RUNNER_055, PANEL_055, '0.5.5'
     if version == '0.5.3' or (version is None and RUNNER_053.is_file() and PANEL_053.is_file()):
         return RUNNER_053, PANEL_053, '0.5.3'
     if version == '0.4.5':
@@ -270,7 +274,7 @@ def startup(values, original=False, *, port=PRIMARY, version=None):
         if budget > limit:
             raise ValueError('请重新编译支持 8192 档的 inferd 引擎后再应用')
     if not runner.is_file():
-        raise ValueError('请先按 README 安装 inferd 0.5.1')
+        raise ValueError('请先按 README 安装受支持的 inferd 版本')
     model = values['model']
     input_config = {}
     if model not in {'flash-next', '27b', '27b-8bit'}:
@@ -362,6 +366,8 @@ def startup(values, original=False, *, port=PRIMARY, version=None):
     if budget is not None:
         env['QSA_INDEXER_BUDGET'] = str(budget)
     env['INFERD_PANEL_ENGINE_VERSION'] = engine_version
+    if engine_version == '0.5.5' and (HOME / '.venvs/inferd-0.5.5/bin/python').is_file():
+        env['INFERD_VENV'] = str(HOME / '.venvs/inferd-0.5.5')
     native_prefill = panel.is_file() and (not original or version is not None or budget is not None)
     env['INFERD_PANEL_PREFILL'] = str(int(native_prefill))
     command = [panel if native_prefill else runner, port, values['agents'], values['step'], values['kv'],

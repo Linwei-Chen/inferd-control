@@ -139,6 +139,6 @@ if __name__ == '__main__':
     parser.add_argument('port', type=int)
     parser.add_argument('--exercise-drain', action='store_true', help='会闸住新请求，只在隔离端口使用')
     parser.add_argument('--image-limit', type=int)
-    parser.add_argument('--engine-version', choices=('0.5.1', '0.5.3'), default='0.5.1')
+    parser.add_argument('--engine-version', choices=('0.5.1', '0.5.3', '0.5.5'), default='0.5.1')
     args = parser.parse_args()
     verify(args.port, args.exercise_drain, args.image_limit, args.engine_version)
