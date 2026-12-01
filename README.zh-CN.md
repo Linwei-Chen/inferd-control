@@ -4,26 +4,28 @@ Inferd Control 是 [inferd](https://github.com/Incept5-AI/inferd) 的开源 macO
 
 ## 安装
 
-Inferd Control 1.1.15 支持 Apple 芯片 Mac 上的 **inferd 0.5.3**。本套安装流程已在 macOS 27 验证，需要 Xcode 或 Command Line Tools 提供的 Swift 编译器。
+Inferd Control 1.1.16 支持 Apple 芯片 Mac 上的 **inferd 0.5.5**。本次配套构建已在 macOS 27 验证。编译控制台和配套引擎需要 Xcode 或 Command Line Tools 提供的 Swift 和 C++ 编译器。
 
-1. macOS 27 用户下载 Apple Silicon 安装包和校验文件。用 `shasum -a 256 -c inferd-0.5.3-macos27-arm64.tar.gz.sha256` 校验，再解压到 `~/.local/opt`。[inferd 0.5.3 发行页](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.3)
-   macOS 26 用户用上游说明准备 Xcode 和 Metal 工具链，切到 `v0.5.3` 标签，在 `engine/` 下运行 `zsh tools/package.sh 0.5.3`，再将生成的安装包解压到 `~/.local/opt`。准备好后，`~/.local/opt/inferd-0.5.3` 下应有 `run.sh` 和 `build/BUILD-INFO`。[上游源码构建说明](https://github.com/Incept5-AI/inferd/blob/v0.5.3/README.md#building-from-source)
-2. 进入 `~/.local/opt/inferd-0.5.3`，执行 `zsh install.sh --model 27b` 安装依赖和模型。已有兼容模型时，执行 `zsh install.sh` 安装依赖，再从控制台选择模型目录。使用图片输入时，可能需要安装与 PyTorch 对应的 `torchvision`。
-3. 从 [Inferd Control 1.1.15 发行页](https://github.com/Linwei-Chen/inferd-control/releases/tag/v1.1.15) 下载并解压源码。在 **Inferd Control 源码目录**运行以下命令。
+1. macOS 27 用户下载 Apple Silicon 安装包和校验文件。用 `shasum -a 256 -c inferd-0.5.5-macos27-arm64.tar.gz.sha256` 校验，再解压到 `~/.local/opt`。[inferd 0.5.5 发行页](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.5)
+
+   macOS 26 用户用上游说明准备 Xcode 和 Metal 工具链，切到 `v0.5.5` 标签，在 `engine/` 下运行 `zsh tools/package.sh 0.5.5`，再将生成的安装包解压到 `~/.local/opt`。准备好后，`~/.local/opt/inferd-0.5.5` 下应有 `run.sh` 和 `build/BUILD-INFO`。[上游源码构建说明](https://github.com/Incept5-AI/inferd/blob/v0.5.5/README.md#building-from-source)
+2. 进入 `~/.local/opt/inferd-0.5.5`，执行 `zsh install.sh --venv "$HOME/.venvs/inferd-0.5.5"`。如果要下载默认 27B 模型，加 `--model 27b`。已有兼容模型可在控制台选择目录。使用图片输入时，可能需要在这个环境里安装与 PyTorch 匹配的 `torchvision`。单独安装 Python 环境，方便回退到旧版。
+3. 下载并解压 Inferd Control 1.1.16 源码，在解压目录运行以下命令。[Inferd Control 1.1.16 发行页](https://github.com/Linwei-Chen/inferd-control/releases/tag/v1.1.16)
 
 ```zsh
-curl -fL https://github.com/Incept5-AI/inferd/archive/aad79c9bedfa299deb19396948dadccdba6c5739.tar.gz -o inferd-v0.5.3-source.tar.gz
-zsh build-observability.sh inferd-v0.5.3-source.tar.gz 0.5.3
+curl -fL https://github.com/Incept5-AI/inferd/archive/f03b2d1efdd10c1b13c92755d0f310937365f8e8.tar.gz -o inferd-v0.5.5-source.tar.gz
+zsh build-observability.sh inferd-v0.5.5-source.tar.gz 0.5.5
 zsh install.sh
 open "$HOME/Applications/Inferd Control.app"
 ```
 
-配套引擎安装到 `~/.local/opt/inferd-0.5.3-panel`。两个 0.5.3 目录都就绪后，控制台在启动实例时优先使用新版。保留原安装也可以继续使用 0.5.1 和 0.4.5。GLM Flash、DeepSeek、Hy4 专用服务和 GGUF 模型可通过上游命令行启动。
+配套引擎安装到 `~/.local/opt/inferd-0.5.5-panel`。两个 0.5.5 目录都就绪后，等当前请求完成，再在控制台启动或重启所选实例即可使用新版。已有 0.5.3、0.5.1 和 0.4.5 安装仍可使用。GLM Flash、DeepSeek、Hy4 专用服务和 GGUF 模型可通过上游命令行启动。
 
 控制台默认连接 `http://127.0.0.1:8300/v1`。可以在其他 OpenAI 兼容客户端填入这个地址。支持 Zcode 的可选同步功能，需先创建 ID 为 `inferd-local` 的本地供应商。
 
 ## 使用
 
+- **1.1.16** 支持 inferd 0.5.5，可查看实时 Prefill、Decode、KV 和图片缓存。上游 0.5.5 修复了大量旧截图随历史发送时可能堵住其他请求的问题。[上游发布说明](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.5)
 - **1.1.15** 配套的 inferd 0.5.3 可显示 Qwen 实时 Prefill 和定期更新的 KV 缓存用量。Flash-Next 的 QSA 预算可沿用模型默认值，或手动选择 2048、4096、8192。
 - **1.1.14** 在「模型与设置 → 推理预设与精度」集中显示 `exact`、`fast`、`legacy` 的默认值。可以直接调整 KV 精度、QA8 和 PF8。ATTN_IQ、W4A8、专家预填充和 Flash-Next 专有精度选项显示该预设的行为，实际内核会根据模型、机器及批次选择。调度步长及 QSA 仍在「上下文与调度」。
 - **1.1.13** 在「模型与设置 → 上下文与调度」提供推理预设、纯读入步长和混跑扩块门槛。Flash-Next 默认使用 `exact`、8-bit KV、基础步长 2048、纯读入步长 8192、`PREFILL_PRIO=0`。门槛为 0 时，新请求读入与旧请求出字共用基础步长。标准权重默认 QSA 2048，引擎默认 MTP 每轮 3 个草稿。已有实例保存的基础步长、KV 精度和 QSA 覆盖值在下次启动时继续生效。
