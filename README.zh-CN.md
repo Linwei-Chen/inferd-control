@@ -4,38 +4,32 @@ Inferd Control 是 [inferd](https://github.com/Incept5-AI/inferd) 的开源 macO
 
 ## 安装
 
-Inferd Control 1.1.16 支持 Apple 芯片 Mac 上的 **inferd 0.5.5**。本次配套构建已在 macOS 27 验证。编译控制台和配套引擎需要 Xcode 或 Command Line Tools 提供的 Swift 和 C++ 编译器。
+Inferd Control 1.1.18 支持 Apple 芯片 Mac 上的 **inferd 0.5.6**。配套构建已在 macOS 27 和 Xcode 27.2 上验证。
 
-1. macOS 27 用户下载 Apple Silicon 安装包和校验文件。用 `shasum -a 256 -c inferd-0.5.5-macos27-arm64.tar.gz.sha256` 校验，再解压到 `~/.local/opt`。[inferd 0.5.5 发行页](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.5)
+1. macOS 27 用户下载 Apple Silicon 安装包和校验文件。用 `shasum -a 256 -c inferd-0.5.6-macos27-arm64.tar.gz.sha256` 校验，再解压到 `~/.local/opt`。[inferd 0.5.6 发行页](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.6)
 
-   macOS 26 用户用上游说明准备 Xcode 和 Metal 工具链，切到 `v0.5.5` 标签，在 `engine/` 下运行 `zsh tools/package.sh 0.5.5`，再将生成的安装包解压到 `~/.local/opt`。准备好后，`~/.local/opt/inferd-0.5.5` 下应有 `run.sh` 和 `build/BUILD-INFO`。[上游源码构建说明](https://github.com/Incept5-AI/inferd/blob/v0.5.5/README.md#building-from-source)
-2. 进入 `~/.local/opt/inferd-0.5.5`，执行 `zsh install.sh --venv "$HOME/.venvs/inferd-0.5.5"`。如果要下载默认 27B 模型，加 `--model 27b`。已有兼容模型可在控制台选择目录。使用图片输入时，可能需要在这个环境里安装与 PyTorch 匹配的 `torchvision`。单独安装 Python 环境，方便回退到旧版。
-3. 下载并解压 Inferd Control 1.1.16 源码，在解压目录运行以下命令。[Inferd Control 1.1.16 发行页](https://github.com/Linwei-Chen/inferd-control/releases/tag/v1.1.16)
+   使用其他 macOS 版本时，按上游 `v0.5.6` 标签的系统要求和源码打包步骤操作。安装完后，`~/.local/opt/inferd-0.5.6` 下应有 `run.sh` 和 `build/BUILD-INFO`。[上游源码构建说明](https://github.com/Incept5-AI/inferd/blob/v0.5.6/README.md#building-from-source)
+2. 进入 `~/.local/opt/inferd-0.5.6`，执行 `zsh install.sh --venv "$HOME/.venvs/inferd-0.5.6"`。如果要下载默认 27B 模型，加 `--model 27b`。已有兼容模型可在控制台选择目录。使用图片输入时，可能需要在这个环境里安装与 PyTorch 匹配的 `torchvision`。单独安装 Python 环境，方便回退到旧版。
+3. 下载并解压 Inferd Control 1.1.18 源码，在解压目录运行以下命令。[Inferd Control 1.1.18 发行页](https://github.com/Linwei-Chen/inferd-control/releases/tag/v1.1.18)
 
 ```zsh
-curl -fL https://github.com/Incept5-AI/inferd/archive/f03b2d1efdd10c1b13c92755d0f310937365f8e8.tar.gz -o inferd-v0.5.5-source.tar.gz
-zsh build-observability.sh inferd-v0.5.5-source.tar.gz 0.5.5
+curl -fL https://github.com/Incept5-AI/inferd/archive/46ecfc12c73e6860e8908c68ca5a0a3e85a24242.tar.gz -o inferd-v0.5.6-source.tar.gz
+zsh build-observability.sh inferd-v0.5.6-source.tar.gz 0.5.6
 zsh install.sh
 open "$HOME/Applications/Inferd Control.app"
 ```
 
-配套引擎安装到 `~/.local/opt/inferd-0.5.5-panel`。两个 0.5.5 目录都就绪后，等当前请求完成，再在控制台启动或重启所选实例即可使用新版。已有 0.5.3、0.5.1 和 0.4.5 安装仍可使用。GLM Flash、DeepSeek、Hy4 专用服务和 GGUF 模型可通过上游命令行启动。
+配套引擎安装到 `~/.local/opt/inferd-0.5.6-panel`，在控制台下次启动实例时使用。已有 0.5.5、0.5.3、0.5.1 和 0.4.5 安装仍可使用。GLM Flash、DeepSeek、Hy4 专用服务和 GGUF 模型可通过上游命令行启动。
 
-### 可选：inferd 0.5.6 共享 KV
+### inferd 0.5.6 共享 KV
 
-按上面的安装步骤把版本号换成 `0.5.6`，并用本版源码构建配套引擎。控制台在下一次启动实例时选用配套版本。
-
-```bash
-curl -fL https://github.com/Incept5-AI/inferd/archive/46ecfc12c73e6860e8908c68ca5a0a3e85a24242.tar.gz -o inferd-v0.5.6-source.tar.gz
-zsh build-observability.sh inferd-v0.5.6-source.tar.gz 0.5.6
-```
-
-打开「模型与设置 → 上下文与调度 → 加入共享 KV」。共享总额只设一次，其他 Qwen 实例打开开关后沿用。每个实例默认保留 2 GiB，上限留 0 即可按需使用共享额度。各模型仍保留自己的端口和 KV 内容。[上游发行页](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.6) · [共享 KV 文档](https://github.com/Incept5-AI/inferd/blob/v0.5.6/docs/SERVING.md#elastic-kv-several-models-on-one-mac)
+打开「模型与设置 → 上下文与调度 → 加入共享 KV」。整机共享总额只设一次，其他兼容的 Qwen 实例打开开关后沿用。每个实例默认保留 2 GiB，上限留 0 即可按需使用共享额度。参与实例各自应用设置后生效，端口和 KV 内容依旧各自管理。在「缓存与日志」可以同时查看整机共享池和当前实例的用量。[共享 KV 文档](https://github.com/Incept5-AI/inferd/blob/v0.5.6/docs/SERVING.md#elastic-kv-several-models-on-one-mac)
 
 控制台默认连接 `http://127.0.0.1:8300/v1`。可以在其他 OpenAI 兼容客户端填入这个地址。支持 Zcode 的可选同步功能，需先创建 ID 为 `inferd-local` 的本地供应商。
 
 ## 使用
 
+- **1.1.18** 支持 inferd 0.5.6。新增共享 KV 设置与用量显示，并加入历史 Token 用量统计。
 - **用量**可按当前实例或所有已配置实例查看今天、近 7 天、近 30 天和全部历史。统计已完成请求的次数、输入总量、缓存输入、未命中输入与输出，数据来自 `~/inference/logs` 的已有控制台日志。模型卸载后也能查看日志中的历史用量。
 - **1.1.16** 支持 inferd 0.5.5，可查看实时 Prefill、Decode、KV 和图片缓存。上游 0.5.5 修复了大量旧截图随历史发送时可能堵住其他请求的问题。[上游发布说明](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.5)
 - **1.1.15** 配套的 inferd 0.5.3 可显示 Qwen 实时 Prefill 和定期更新的 KV 缓存用量。Flash-Next 的 QSA 预算可沿用模型默认值，或手动选择 2048、4096、8192。
@@ -59,7 +53,7 @@ zsh build-observability.sh inferd-v0.5.6-source.tar.gz 0.5.6
 
 菜单栏、监控、缓存、日志和「复制 API 地址」随选中实例切换。运行后点「同步 Zcode」，可登记独立供应商 `inferd-local-8301`，地址为 `http://127.0.0.1:8301/v1`。原有 8300 供应商继续供此前的会话使用。
 
-各实例有自己的 KV 和视觉缓存。附加实例在所选 SSD 文件夹中用 `inferd-<端口>` 子目录。两套服务都用同一台 Mac 的内存和 GPU，并发或长上下文过高时需缩小 KV 池。
+各实例保存自己的 KV 和视觉缓存内容。开启共享 KV 的兼容 Qwen 实例可以共用一份 KV 内存额度。启用 SSD 缓存的附加实例在所选文件夹中用 `inferd-<端口>` 子目录。所有实例都使用同一台 Mac 的内存和 GPU。
 
 ## 实机对照
 

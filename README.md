@@ -11,6 +11,10 @@ Inferd Control is an independent SwiftUI menu-bar app for [inferd](https://githu
 
 Open **用量** to see completed requests and input, cached input, uncached input, and output tokens. Choose today's usage, the last 7 or 30 calendar days, or all available history for the selected instance or all configured instances. It reads the control panel's existing logs under `~/inference/logs`, including history from stopped instances.
 
+## Version 1.1.18
+
+Adds inferd 0.5.6 support, opt-in shared KV budgeting for compatible Qwen instances, and live shared and per-instance KV usage. The **用量** tab adds local token usage history.
+
 ## Version 1.1.16
 
 The matching inferd 0.5.5 build supports live Prefill, Decode, and KV and image-cache monitoring. Inferd 0.5.5 fixes a request-delivery stall that could delay concurrent turns with long screenshot histories. [Upstream release notes](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.5)
@@ -47,33 +51,26 @@ The default two-line readout uses a narrower, fixed-width menu item. Hold Comman
 
 ## Install
 
-Inferd Control 1.1.16 supports **inferd 0.5.5** on Apple Silicon. The pairing was verified on macOS 27. Building the app and the matching engine requires the Swift and C++ compilers from Xcode or Command Line Tools.
+Inferd Control 1.1.18 supports **inferd 0.5.6** on Apple Silicon. The pairing was verified on macOS 27 with Xcode 27.2.
 
-1. On macOS 27, download the Apple Silicon archive and its checksum. Verify it with `shasum -a 256 -c inferd-0.5.5-macos27-arm64.tar.gz.sha256`, then extract it into `~/.local/opt`. [inferd 0.5.5 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.5)
+1. On macOS 27, download the Apple Silicon archive and its checksum. Verify it with `shasum -a 256 -c inferd-0.5.6-macos27-arm64.tar.gz.sha256`, then extract it into `~/.local/opt`. [inferd 0.5.6 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.6)
 
-   On macOS 26, check out the `v0.5.5` tag and follow the upstream Xcode and Metal toolchain setup. Run `zsh tools/package.sh 0.5.5` from `engine/` and extract the result into `~/.local/opt`. In either case, `~/.local/opt/inferd-0.5.5` should contain `run.sh` and `build/BUILD-INFO`. [Upstream source build instructions](https://github.com/Incept5-AI/inferd/blob/v0.5.5/README.md#building-from-source)
-2. From `~/.local/opt/inferd-0.5.5`, run `zsh install.sh --venv "$HOME/.venvs/inferd-0.5.5"`. Add `--model 27b` to get the default 27B checkpoint, or choose an existing compatible checkpoint in the app. Image input may also require `torchvision` matching PyTorch in this environment. Keeping this environment separate preserves the previous install for rollback.
-3. Download and extract the Inferd Control 1.1.16 source archive. Run the commands below from the extracted directory. [Inferd Control 1.1.16 release](https://github.com/Linwei-Chen/inferd-control/releases/tag/v1.1.16)
+   For other macOS versions, follow the upstream requirements and source packaging instructions for the `v0.5.6` tag. The installed engine should have `run.sh` and `build/BUILD-INFO` under `~/.local/opt/inferd-0.5.6`. [Upstream source build instructions](https://github.com/Incept5-AI/inferd/blob/v0.5.6/README.md#building-from-source)
+2. From `~/.local/opt/inferd-0.5.6`, run `zsh install.sh --venv "$HOME/.venvs/inferd-0.5.6"`. Add `--model 27b` to get the default 27B checkpoint, or choose an existing compatible checkpoint in the app. Image input may also require `torchvision` matching PyTorch in this environment. Keeping this environment separate preserves the previous install for rollback.
+3. Download and extract the Inferd Control 1.1.18 source archive. Run the commands below from the extracted directory. [Inferd Control 1.1.18 release](https://github.com/Linwei-Chen/inferd-control/releases/tag/v1.1.18)
 
 ```zsh
-curl -fL https://github.com/Incept5-AI/inferd/archive/f03b2d1efdd10c1b13c92755d0f310937365f8e8.tar.gz -o inferd-v0.5.5-source.tar.gz
-zsh build-observability.sh inferd-v0.5.5-source.tar.gz 0.5.5
+curl -fL https://github.com/Incept5-AI/inferd/archive/46ecfc12c73e6860e8908c68ca5a0a3e85a24242.tar.gz -o inferd-v0.5.6-source.tar.gz
+zsh build-observability.sh inferd-v0.5.6-source.tar.gz 0.5.6
 zsh install.sh
 open "$HOME/Applications/Inferd Control.app"
 ```
 
-The matching build installs into `~/.local/opt/inferd-0.5.5-panel`. When both 0.5.5 directories are present, the app selects it on the next instance start after current requests finish. The app also supports existing 0.5.3, 0.5.1 and 0.4.5 installations. Leave QSA on **按模型** to use the value stored with the weights. The upstream frontend's `/v1/requests` endpoint reports request stages.
+The matching build installs into `~/.local/opt/inferd-0.5.6-panel`. The app selects it when the instance next starts. Existing supported installations of 0.5.5, 0.5.3, 0.5.1, and 0.4.5 remain available. Leave QSA on **按模型** to use the value stored with the weights. The upstream frontend's `/v1/requests` endpoint reports request stages.
 
-### Optional shared KV with inferd 0.5.6
+### Shared KV with inferd 0.5.6
 
-Follow the install steps above with version `0.5.6` and build the matching engine from that release's source.
-
-```bash
-curl -fL https://github.com/Incept5-AI/inferd/archive/46ecfc12c73e6860e8908c68ca5a0a3e85a24242.tar.gz -o inferd-v0.5.6-source.tar.gz
-zsh build-observability.sh inferd-v0.5.6-source.tar.gz 0.5.6
-```
-
-In **模型与设置 → 上下文与调度**, enable **加入共享 KV**. Set the shared total once. Other Qwen instances use it when they join. Each instance defaults to a 2 GiB minimum, and a cap of 0 lets it request up to the shared total. Instances keep separate ports and cache contents. [Upstream release](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.6) · [Shared KV guide](https://github.com/Incept5-AI/inferd/blob/v0.5.6/docs/SERVING.md#elastic-kv-several-models-on-one-mac)
+In **模型与设置 → 上下文与调度**, enable **加入共享 KV**. Set the shared total once. Other compatible Qwen instances use it when they join. Each instance defaults to a 2 GiB minimum, and a cap of 0 lets it request up to the shared total. Apply the setting to each participating instance. Instances keep separate ports and cache contents. **缓存与日志** shows memory assigned to the shared pool and to the selected instance. [Shared KV guide](https://github.com/Incept5-AI/inferd/blob/v0.5.6/docs/SERVING.md#elastic-kv-several-models-on-one-mac)
 
 For existing Qwen profiles, the app applies the saved numerical preset and KV precision. Use the upstream CLI to start the independent GLM Flash, DeepSeek and Hy4 servers or to load GGUF models directly.
 
@@ -89,7 +86,7 @@ Start, stop and restart operate on the selected port. Force unload cancels activ
 
 To register an additional endpoint with Zcode, select it while running and click **同步 Zcode**. The app creates an independent provider such as `inferd-local-8301` using the `inferd-local` rule as a template. Stopped instances keep their provider rules so saved conversations can reconnect after a restart.
 
-Each process has its own KV, vision cache and settings. For supported SSD caches, each added instance uses an `inferd-<port>` directory under its selected folder. All processes share the same physical memory and GPU. The app checks estimated free memory against the loaded weight and cache sizes when another managed instance is running.
+Each process has its own cache contents and settings. Participating Qwen instances can draw from a shared KV memory budget. For supported SSD caches, each added instance uses an `inferd-<port>` directory under its selected folder. All processes share the same physical memory and GPU. The app checks estimated free memory against the loaded weight and cache sizes when another managed instance is running.
 
 ## What the patches do
 
@@ -102,8 +99,8 @@ Each process has its own KV, vision cache and settings. For supported SSD caches
 ```zsh
 python3 -m pip install numpy
 python3 -m unittest -v test_instances test_vision_feature_cache
-swiftc -typecheck -parse-as-library InferdMenu.swift
-swiftc -D INFERD_CONTROL_TEST -parse-as-library InferdMenu.swift tools/test_loading.swift -o /tmp/inferd-test-loading
+swiftc -typecheck -parse-as-library InferdMenu.swift TokenUsage.swift
+swiftc -D INFERD_CONTROL_TEST -parse-as-library InferdMenu.swift TokenUsage.swift tools/test_loading.swift -o /tmp/inferd-test-loading
 /tmp/inferd-test-loading
 python3 tools/verify_051.py 18351 --exercise-drain --image-limit 4
 PYTHONPATH="$HOME/.local/opt/inferd-0.4.5-panel/frontend" \
