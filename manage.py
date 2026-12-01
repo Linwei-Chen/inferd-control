@@ -199,16 +199,19 @@ def validate(user):
         raise ValueError('SSD 重启恢复选项无效')
     if type(values['elasticKV']) is not bool:
         raise ValueError('共享 KV 开关无效')
-    for key in ('kvShared', 'kvMinimum', 'kvMaximum'):
+    for key, label, lower in (('kvShared', '整机共享总额', 1), ('kvMinimum', '实例最低保留量', 0),
+                              ('kvMaximum', '实例上限', 1)):
         value = values[key]
-        if value is not None and (type(value) is not int or not 1 <= value <= 1024):
-            raise ValueError('共享 KV 的总额、保留量和上限须为 1–1024 GiB')
+        if value is not None and (type(value) is not int or not lower <= value <= 1024):
+            raise ValueError(f'共享 KV 的{label}须为 {lower}–1024 GiB')
     return values
 
 
 def elastic_limits(values):
     shared = values.get('kvShared') or load(STATE / 'kv-shared.json', None) or values['kv']
-    minimum = values.get('kvMinimum') or min(2, shared)
+    minimum = values.get('kvMinimum')
+    if minimum is None:
+        minimum = min(2, shared)
     maximum = values.get('kvMaximum')
     if minimum > shared or (maximum is not None and not minimum <= maximum <= shared):
         raise ValueError('共享 KV 的最低保留须不超过实例上限和整机总额')
@@ -218,10 +221,13 @@ def elastic_limits(values):
 def elastic_lease_matches(memory, shared, minimum, maximum):
     lease = memory.get('lease') or {}
     extent = lease.get('extent_gib') or 0
+    actual_minimum = lease.get('min_gib')
     # Metal 按整块分配，实例的实际保留量和上限会取整。全机预算仍须精确匹配。
+    target_minimum = extent if minimum == 0 else minimum
+    minimum_tolerance = 0.001 if minimum == 0 else extent + 0.001
     return (memory.get('elastic') is True and extent > 0
             and (lease.get('shared') or {}).get('budget_gib') == shared
-            and abs(lease.get('min_gib', 0) - minimum) <= extent + 0.001
+            and actual_minimum is not None and abs(actual_minimum - target_minimum) <= minimum_tolerance
             and abs(lease.get('max_gib', 0) - (maximum or shared)) <= extent + 0.001)
 
 
@@ -687,8 +693,12 @@ def main(action, port=PRIMARY):
                         f'纯读入预算 {env["PREFILL_STEP"]} · 混跑扩块门槛 {prio}\n')
         else:
             schedule = ''
-        kv_description = (f'共享 KV {env["KV_SHARED_GIB"]} GiB · 保留 {env["KV_MIN_GIB"]} GiB'
-                          if 'ELASTIC_KV' in env else f'KV {command[4]} GiB')
+        if 'ELASTIC_KV' in env:
+            minimum = env['KV_MIN_GIB']
+            reserve = '一个分配块' if minimum == '0' else f'{minimum} GiB'
+            kv_description = f'共享 KV {env["KV_SHARED_GIB"]} GiB · 保留{reserve}'
+        else:
+            kv_description = f'KV {command[4]} GiB'
         return {'message': f'{target.name} · {base_url(port)}/v1\n{draft}{qsa}\n'
                            f'{command[2]} 路 · {int(command[-1]):,} token · {kv_description} · {precision}\n'
                            f'{schedule}'

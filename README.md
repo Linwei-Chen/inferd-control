@@ -11,6 +11,10 @@ Inferd Control is an independent SwiftUI menu-bar app for [inferd](https://githu
 
 Open **用量** to see completed requests and input, cached input, uncached input, and output tokens. Choose today's usage, the last 7 or 30 calendar days, or all available history for the selected instance or all configured instances. It reads the control panel's existing logs under `~/inference/logs`, including history from stopped instances.
 
+## Version 1.1.19
+
+The shared KV minimum can be set to 0 GiB. Inferd 0.5.6 keeps one allocation extent in this mode.
+
 ## Version 1.1.18
 
 Adds inferd 0.5.6 support, opt-in shared KV budgeting for compatible Qwen instances, and live shared and per-instance KV usage. The **用量** tab adds local token usage history.
@@ -51,13 +55,13 @@ The default two-line readout uses a narrower, fixed-width menu item. Hold Comman
 
 ## Install
 
-Inferd Control 1.1.18 supports **inferd 0.5.6** on Apple Silicon. The pairing was verified on macOS 27 with Xcode 27.2.
+Inferd Control 1.1.19 supports **inferd 0.5.6** on Apple Silicon. The pairing was verified on macOS 27 with Xcode 27.2.
 
 1. On macOS 27, download the Apple Silicon archive and its checksum. Verify it with `shasum -a 256 -c inferd-0.5.6-macos27-arm64.tar.gz.sha256`, then extract it into `~/.local/opt`. [inferd 0.5.6 release](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.6)
 
    For other macOS versions, follow the upstream requirements and source packaging instructions for the `v0.5.6` tag. The installed engine should have `run.sh` and `build/BUILD-INFO` under `~/.local/opt/inferd-0.5.6`. [Upstream source build instructions](https://github.com/Incept5-AI/inferd/blob/v0.5.6/README.md#building-from-source)
 2. From `~/.local/opt/inferd-0.5.6`, run `zsh install.sh --venv "$HOME/.venvs/inferd-0.5.6"`. Add `--model 27b` to get the default 27B checkpoint, or choose an existing compatible checkpoint in the app. Image input may also require `torchvision` matching PyTorch in this environment. Keeping this environment separate preserves the previous install for rollback.
-3. Download and extract the Inferd Control 1.1.18 source archive. Run the commands below from the extracted directory. [Inferd Control 1.1.18 release](https://github.com/Linwei-Chen/inferd-control/releases/tag/v1.1.18)
+3. Download and extract the Inferd Control 1.1.19 source archive. Run the commands below from the extracted directory. [Inferd Control 1.1.19 release](https://github.com/Linwei-Chen/inferd-control/releases/tag/v1.1.19)
 
 ```zsh
 curl -fL https://github.com/Incept5-AI/inferd/archive/46ecfc12c73e6860e8908c68ca5a0a3e85a24242.tar.gz -o inferd-v0.5.6-source.tar.gz
@@ -70,7 +74,7 @@ The matching build installs into `~/.local/opt/inferd-0.5.6-panel`. The app sele
 
 ### Shared KV with inferd 0.5.6
 
-In **模型与设置 → 上下文与调度**, enable **加入共享 KV**. Set the shared total once. Other compatible Qwen instances use it when they join. Each instance defaults to a 2 GiB minimum, and a cap of 0 lets it request up to the shared total. Apply the setting to each participating instance. Instances keep separate ports and cache contents. **缓存与日志** shows memory assigned to the shared pool and to the selected instance. [Shared KV guide](https://github.com/Incept5-AI/inferd/blob/v0.5.6/docs/SERVING.md#elastic-kv-several-models-on-one-mac)
+In **模型与设置 → 上下文与调度**, enable **加入共享 KV**. Set the shared total once. Other compatible Qwen instances use it when they join. Each instance defaults to a 2 GiB minimum. A minimum of 0 keeps one allocation extent, and a cap of 0 lets the instance request up to the shared total. Apply the setting to each participating instance. Instances keep separate ports and cache contents. **缓存与日志** shows memory assigned to the shared pool and to the selected instance. [Shared KV guide](https://github.com/Incept5-AI/inferd/blob/v0.5.6/docs/SERVING.md#elastic-kv-several-models-on-one-mac)
 
 For existing Qwen profiles, the app applies the saved numerical preset and KV precision. Use the upstream CLI to start the independent GLM Flash, DeepSeek and Hy4 servers or to load GGUF models directly.
 

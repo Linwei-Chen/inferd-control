@@ -999,7 +999,7 @@ struct Panel: View {
                 integer("整机共享总额（GiB）", shared)
                 integer("本实例最低保留（GiB）", minimum)
                 integer("本实例上限（0 = 共享总额）", maximum)
-                Text("共享总额只设一次，其他实例打开开关就会沿用。最低保留默认 2 GiB。")
+                Text("共享总额只设一次。最低保留默认 2 GiB，填 0 时引擎只保留一个分配块。")
                     .font(.caption).foregroundStyle(.secondary)
             } else {
                 integer("独立 KV 缓存池（GiB）", $console.settings.kv)
@@ -1348,7 +1348,8 @@ struct Panel: View {
                 }
                 if let applied = console.applied, console.model != nil {
                     if applied.elasticKV == true, let shared = applied.kvShared, let minimum = applied.kvMinimum {
-                        LabeledContent("共享 KV", value: "整机 \(shared) GiB · 本实例保留 \(minimum) GiB")
+                        let reserve = minimum == 0 ? "一个分配块" : "\(minimum) GiB"
+                        LabeledContent("共享 KV", value: "整机 \(shared) GiB · 本实例保留\(reserve)")
                         if let maximum = applied.kvMaximum {
                             LabeledContent("本实例 KV 上限", value: "\(maximum) GiB")
                         }

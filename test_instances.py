@@ -143,6 +143,33 @@ class InstanceTests(unittest.TestCase):
         self.assertFalse(manage.elastic_lease_matches({'elastic': True, 'lease': lease}, 28, 4, None))
         self.assertFalse(manage.elastic_lease_matches({'elastic': True, 'lease': lease}, 28, 2, 12))
 
+    def test_zero_minimum_is_saved_and_passed_to_the_engine(self):
+        target = self.checkpoint('dense')
+        manage.atomic_json(target / 'config.json', {'model_type': 'qwen3_8'})
+        self.save(8300, model=str(target), elasticKV=True, kvShared=28, kvMinimum=0)
+        settings = manage.profile_state(8300)['settings']
+        self.assertEqual(settings['kvMinimum'], 0)
+        self.assertEqual(manage.elastic_limits(settings), (28, 0, None))
+        preview = subprocess.CompletedProcess([], 0, f'model     {target}\nengine    ./build/inferd MTP=0\n', '')
+        runner = self.root / 'run.sh'
+        with patch.object(manage, 'launch_paths', return_value=(runner, runner, '0.5.6')), \
+             patch.object(manage, 'run', return_value=preview) as run:
+            command, env, _ = manage.startup(settings)
+            options = run.call_args.args[0]
+            self.assertEqual(options[options.index('--kv-min') + 1], 0)
+            self.assertEqual(command[4], 0)
+            self.assertEqual(env['KV_MIN_GIB'], '0')
+            with patch('sys.stdin', io.StringIO(json.dumps(settings))):
+                self.assertIn('保留一个分配块', manage.main('preview')['message'])
+        with self.assertRaisesRegex(ValueError, '0–1024'):
+            self.save(8300, elasticKV=True, kvMinimum=-1)
+
+    def test_zero_minimum_requires_one_reported_extent(self):
+        lease = {'extent_gib': 0.2856, 'max_gib': 27.99, 'shared': {'budget_gib': 28}}
+        for actual, accepted in ((0.286, True), (0.0, False), (0.571, False), (2.0, False), (None, False)):
+            memory = {'elastic': True, 'lease': lease | {'min_gib': actual}}
+            self.assertEqual(manage.elastic_lease_matches(memory, 28, 0, None), accepted)
+
     def test_preview_and_spill_namespace(self):
         target = self.checkpoint('dense')
         disk = self.root / 'disk'
