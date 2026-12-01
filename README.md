@@ -134,6 +134,8 @@ See the [19- and 47-image benchmark](docs/vision-cache-benchmark.md) for the pre
 
 See the [Flash-Next concurrency benchmark](docs/benchmarks/flash-next-m5-ultra/) for 30 test cases on a 64-GPU-core M5 Ultra Mac Studio, including Preset, MTP, QSA and KV comparisons, timing and memory data, and Quick64 reproduction steps.
 
+[Inferd 0.5.6 context-length and concurrency results](docs/benchmarks/flash-next-m5-ultra/inferd-0.5.6-2026-12-02/) include single-stream cold prefill up to 204,800 tokens, cold and warm batches of 1–16 requests at 32,768 tokens per request, and per-request timing CSVs.
+
 ## License
 
 [Apache-2.0](LICENSE). Upstream acknowledgments and patch provenance are in [NOTICE](NOTICE).

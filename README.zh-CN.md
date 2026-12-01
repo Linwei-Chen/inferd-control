@@ -64,6 +64,8 @@ open "$HOME/Applications/Inferd Control.app"
 
 **Flash-Next 并发。** [30 项速度与内存评测](docs/benchmarks/flash-next-m5-ultra/) 对比 1、4、8 路的预设、MTP、QSA 和 KV 精度。附逐轮与逐请求数值、32K 冷读入和混跑对照，以及 Quick64 复现步骤。
 
+[Inferd 0.5.6 上下文与并发实测](docs/benchmarks/flash-next-m5-ultra/inferd-0.5.6-2026-12-02/) 补充单路冷读至 204,800 token，以及每路 32,768 token 的 1–16 路冷暖对照，附逐请求 CSV。
+
 Mac Studio M5 Ultra（30 核 CPU、64 核 GPU、256 GB），inferd v0.4.5，Qwen3.8-Flash-Next-oQ4e-mtp，单路，每组各测三次。旧版也已缓存视觉特征。新版多跳过一次解码和缩放。
 
 | 全命中图片 | 旧版准备耗时 | 新版准备耗时 | 减少 |
