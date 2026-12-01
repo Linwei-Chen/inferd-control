@@ -31,14 +31,17 @@ RUNNER_053 = HOME / '.local/opt/inferd-0.5.3/run.sh'
 PANEL_053 = HOME / '.local/opt/inferd-0.5.3-panel/run.sh'
 RUNNER_055 = HOME / '.local/opt/inferd-0.5.5/run.sh'
 PANEL_055 = HOME / '.local/opt/inferd-0.5.5-panel/run.sh'
+RUNNER_056 = HOME / '.local/opt/inferd-0.5.6/run.sh'
+PANEL_056 = HOME / '.local/opt/inferd-0.5.6-panel/run.sh'
 RUNNER, PREFILL_RUNNER = ((CURRENT_RUNNER, CURRENT_PANEL) if CURRENT_RUNNER.is_file()
                           else (LEGACY_RUNNER, LEGACY_PANEL))
-LAUNCHER = next((path for path in (RUNNER_055, RUNNER_053) if path.is_file()), RUNNER)
+LAUNCHER = next((path for path in (RUNNER_056, RUNNER_055, RUNNER_053) if path.is_file()), RUNNER)
 PROVIDER = HOME / '.zcode/v2/provider_config.json'
 PRIMARY = 8300
 FLASH = 'Qwen3.8-Flash-Next-oQ4e-mtp'
 DEFAULT = {'model': '27b', 'draftMode': 'auto', 'draftPath': '', 'mtpDrafts': None, 'agents': 4,
-           'context': 32768, 'kv': 4, 'snapshots': 8, 'step': 2048, 'qsaBudget': None,
+           'context': 32768, 'kv': 4, 'elasticKV': False, 'kvShared': None, 'kvMinimum': None, 'kvMaximum': None,
+           'snapshots': 8, 'step': 2048, 'qsaBudget': None,
            'preset': None, 'prefillStep': None, 'prefillPrio': None,
            'kvPrecision': '8-bit', 'qa8': 'auto', 'pf8': 'auto', 'spillPath': '', 'spillGiB': 64,
            'persist': True, 'temperature': '', 'topP': '', 'topK': '', 'thinking': 'auto',
@@ -98,10 +101,16 @@ def profile_state(port):
         if profile is None:
             raise ValueError(f'实例 {port} 不存在')
         saved, applied = profile['settings'], profile.get('applied')
-    return {'settings': DEFAULT | saved, 'applied': None if applied is None else DEFAULT | applied}
+    shared = load(STATE / 'kv-shared.json', None)
+    return {'settings': DEFAULT | saved | {'kvShared': shared},
+            'applied': None if applied is None else DEFAULT | applied}
 
 
 def save_profile(port, settings, applied, *, started=False):
+    if settings.get('elasticKV'):
+        shared, _, _ = elastic_limits(settings)
+        atomic_json(STATE / 'kv-shared.json', shared)
+    settings = {key: value for key, value in settings.items() if key != 'kvShared'}
     if port == PRIMARY:
         if started:
             atomic_json(APPLIED, applied)
@@ -134,7 +143,7 @@ def run(argv, extra=None, timeout=530):
            'INFERD_MODELS': os.environ.get('INFERD_MODELS', str(HOME / 'models')), 'INFERD_HOST': '127.0.0.1',
            'INFERD_LOGS': str(HOME / 'inference/logs')}
     # 这些控制台设置不继承登录环境中的覆盖值。
-    for key in ('QSA_INDEXER_BUDGET', 'PREFILL_PRIO'):
+    for key in ('QSA_INDEXER_BUDGET', 'PREFILL_PRIO', 'ELASTIC_KV', 'KV_SHARED_GIB', 'KV_MIN_GIB', 'KV_MAX_GIB'):
         env.pop(key, None)
     env.update(extra or {})
     return subprocess.run([str(item) for item in argv], env=env, text=True,
@@ -188,7 +197,32 @@ def validate(user):
         raise ValueError('QSA 注意力预算须为 2048、4096、8192 或按模型')
     if type(values['persist']) is not bool:
         raise ValueError('SSD 重启恢复选项无效')
+    if type(values['elasticKV']) is not bool:
+        raise ValueError('共享 KV 开关无效')
+    for key in ('kvShared', 'kvMinimum', 'kvMaximum'):
+        value = values[key]
+        if value is not None and (type(value) is not int or not 1 <= value <= 1024):
+            raise ValueError('共享 KV 的总额、保留量和上限须为 1–1024 GiB')
     return values
+
+
+def elastic_limits(values):
+    shared = values.get('kvShared') or load(STATE / 'kv-shared.json', None) or values['kv']
+    minimum = values.get('kvMinimum') or min(2, shared)
+    maximum = values.get('kvMaximum')
+    if minimum > shared or (maximum is not None and not minimum <= maximum <= shared):
+        raise ValueError('共享 KV 的最低保留须不超过实例上限和整机总额')
+    return shared, minimum, maximum
+
+
+def elastic_lease_matches(memory, shared, minimum, maximum):
+    lease = memory.get('lease') or {}
+    extent = lease.get('extent_gib') or 0
+    # Metal 按整块分配，实例的实际保留量和上限会取整。全机预算仍须精确匹配。
+    return (memory.get('elastic') is True and extent > 0
+            and (lease.get('shared') or {}).get('budget_gib') == shared
+            and abs(lease.get('min_gib', 0) - minimum) <= extent + 0.001
+            and abs(lease.get('max_gib', 0) - (maximum or shared)) <= extent + 0.001)
 
 
 def request_defaults(values):
@@ -236,6 +270,8 @@ def spill_directory(values, port):
 
 def launch_paths(version=None):
     """只有新版监控构建已准备好时，才把新版作为界面默认。"""
+    if version == '0.5.6' or (version is None and RUNNER_056.is_file() and PANEL_056.is_file()):
+        return RUNNER_056, PANEL_056, '0.5.6'
     if version == '0.5.5' or (version is None and RUNNER_055.is_file() and PANEL_055.is_file()):
         return RUNNER_055, PANEL_055, '0.5.5'
     if version == '0.5.3' or (version is None and RUNNER_053.is_file() and PANEL_053.is_file()):
@@ -266,6 +302,10 @@ def flash_checkpoint(model, config):
 def startup(values, original=False, *, port=PRIMARY, version=None):
     runner, panel, engine_version = launch_paths(version)
     modern = engine_version != '0.4.5'
+    elastic = values.get('elasticKV', False)
+    if elastic and engine_version != '0.5.6':
+        raise ValueError('共享 KV 需要 inferd 0.5.6 及配套控制台引擎')
+    shared, minimum, maximum = elastic_limits(values) if elastic else (None, values['kv'], None)
     budget = values.get('qsaBudget')
     if budget is not None:
         limit = qsa_budget_limit(panel)
@@ -294,8 +334,13 @@ def startup(values, original=False, *, port=PRIMARY, version=None):
         prefill_prio = values['prefillPrio']
         if prefill_prio is None and flash_exact:
             prefill_prio = 0
-        options += ['--agents', values['agents'], '--context', values['context'],
-                    '--kv', values['kv'], '--snapshots', values['snapshots']]
+        options += ['--agents', values['agents'], '--context', values['context'], '--snapshots', values['snapshots']]
+        if elastic:
+            options += ['--kv-min', minimum, '--kv-shared', shared]
+            if maximum is not None:
+                options += ['--kv-max', maximum]
+        else:
+            options += ['--kv', minimum]
         preview_env = {'INFERD_PRESET': preset, 'KV8': str(int(values['kvPrecision'] == '8-bit')),
                        'PREFILL_STEP': str(prefill_step)}
     if draft == 'off' or draft == 'mtp':
@@ -317,6 +362,8 @@ def startup(values, original=False, *, port=PRIMARY, version=None):
     model_config = load(model_path / 'config.json', {})
     language = model_config.get('text_config', model_config)
     is_flash = flash_checkpoint(model_path.name, model_config)
+    if elastic and not str(language.get('model_type', '')).startswith(('qwen3_5', 'qwen3_6', 'qwen3_8', 'qwen4_exp')):
+        raise ValueError('此版本的共享 KV 适用于 Qwen3.5／3.6／3.8（含 Flash-Next）')
     if budget is not None and (not str(language.get('model_type', '')).startswith('qwen4_exp')
                                or language.get('indexer_compress_ratio') != 4
                                or not language.get('indexer_head_dim')):
@@ -366,11 +413,16 @@ def startup(values, original=False, *, port=PRIMARY, version=None):
     if budget is not None:
         env['QSA_INDEXER_BUDGET'] = str(budget)
     env['INFERD_PANEL_ENGINE_VERSION'] = engine_version
-    if engine_version == '0.5.5' and (HOME / '.venvs/inferd-0.5.5/bin/python').is_file():
-        env['INFERD_VENV'] = str(HOME / '.venvs/inferd-0.5.5')
+    version_venv = HOME / f'.venvs/inferd-{engine_version}'
+    if engine_version in ('0.5.5', '0.5.6') and (version_venv / 'bin/python').is_file():
+        env['INFERD_VENV'] = str(version_venv)
+    if elastic:
+        env.update(ELASTIC_KV='1', KV_SHARED_GIB=str(shared), KV_MIN_GIB=str(minimum))
+        if maximum is not None:
+            env['KV_MAX_GIB'] = str(maximum)
     native_prefill = panel.is_file() and (not original or version is not None or budget is not None)
     env['INFERD_PANEL_PREFILL'] = str(int(native_prefill))
-    command = [panel if native_prefill else runner, port, values['agents'], values['step'], values['kv'],
+    command = [panel if native_prefill else runner, port, values['agents'], values['step'], minimum,
                values['snapshots'], values['context']]
     return command, env, model_path
 
@@ -493,8 +545,9 @@ def state(port):
         instances.append({'port': number, 'model': entry['settings']['model'],
                           'appliedModel': entry['applied']['model'] if entry['applied'] else None})
     budget_limit = qsa_budget_limit()
+    version = launch_paths()[2]
     return {**profile_state(port), 'instances': instances, 'qsaEngineAvailable': budget_limit > 0,
-            'qsaBudgetLimit': budget_limit, 'presetAvailable': launch_paths()[2] != '0.4.5'}
+            'qsaBudgetLimit': budget_limit, 'presetAvailable': version != '0.4.5', 'elasticKVAvailable': version == '0.5.6'}
 
 
 def model_weights_size(target, draft):
@@ -508,11 +561,12 @@ def start_memory_check(target, env, values, port, previous=None):
     weights = model_weights_size(target, env['DRAFT'])
     if not weights:
         return
-    estimate = weights + (values['kv'] << 30) + (values['visionCacheMiB'] << 20)
+    estimate = weights + (int(env.get('KV_MIN_GIB', values['kv'])) << 30) + (values['visionCacheMiB'] << 20)
     if previous:
         try:
             _, current_env, current_path = startup(previous, port=port)
-            estimate -= model_weights_size(current_path, current_env['DRAFT']) + (previous['kv'] << 30)
+            previous_kv = int(current_env.get('KV_MIN_GIB', previous['kv']))
+            estimate -= model_weights_size(current_path, current_env['DRAFT']) + (previous_kv << 30)
         except (OSError, ValueError, RuntimeError, StopIteration, subprocess.SubprocessError):
             pass
     try:
@@ -529,6 +583,21 @@ def start_memory_check(target, env, values, port, previous=None):
 
 def start(values, *, port=PRIMARY, force=False):
     command, env, target = startup(values, port=port)
+    if values.get('elasticKV'):
+        shared, minimum, maximum = elastic_limits(values)
+        reserved = minimum
+        for other in profile_ports():
+            if other == port:
+                continue
+            sibling = profile_state(other)['applied']
+            if sibling and sibling.get('elasticKV') and running(other):
+                sibling_shared, sibling_minimum, _ = elastic_limits(sibling)
+                if sibling_shared != shared:
+                    raise ValueError(f'端口 {other} 正使用 {sibling_shared} GiB 共享总额。调整总额前请先卸载其他共享实例。')
+                reserved += sibling_minimum
+        if reserved > shared:
+            raise ValueError('已启动实例和本实例的最低保留量之和超过共享总额')
+        values = values | {'kvShared': shared, 'kvMinimum': minimum, 'kvMaximum': maximum}
     previous = profile_state(port)['applied']
     online = running(port)
     prior_monitor = probe('/_inferd_panel/live', port=port) if online else None
@@ -560,6 +629,10 @@ def start(values, *, port=PRIMARY, force=False):
         monitor = http('/_inferd_panel/live', port=port)
         if not monitor['online'] or (env['INFERD_PANEL_PREFILL'] == '1' and not monitor.get('native_prefill')):
             raise RuntimeError('实时监控未连接到引擎')
+        if values.get('elasticKV'):
+            memory = http('/v1/memory', timeout=7, port=port)
+            if not elastic_lease_matches(memory, shared, minimum, maximum):
+                raise RuntimeError('inferd 实际报告的共享 KV 额度与设置不符')
         if monitor.get('supports_images', True) and (command[0].parent / 'frontend' / 'vision_feature_cache.py').is_file():
             vision = monitor.get('vision_cache') or {}
             if (vision.get('capacity_bytes') != values['visionCacheMiB'] << 20
@@ -614,8 +687,10 @@ def main(action, port=PRIMARY):
                         f'纯读入预算 {env["PREFILL_STEP"]} · 混跑扩块门槛 {prio}\n')
         else:
             schedule = ''
+        kv_description = (f'共享 KV {env["KV_SHARED_GIB"]} GiB · 保留 {env["KV_MIN_GIB"]} GiB'
+                          if 'ELASTIC_KV' in env else f'KV {command[4]} GiB')
         return {'message': f'{target.name} · {base_url(port)}/v1\n{draft}{qsa}\n'
-                           f'{command[2]} 路 · {int(command[-1]):,} token · KV {command[4]} GiB · {precision}\n'
+                           f'{command[2]} 路 · {int(command[-1]):,} token · {kv_description} · {precision}\n'
                            f'{schedule}'
                            f'单次请求最多 {env["INFERD_IMAGE_MAX_COUNT"]} 张图\n视觉缓存：{vision}'}
     values = validate(json.load(sys.stdin)) if action in {'save', 'apply', 'wait-and-apply', 'force-apply'} else None

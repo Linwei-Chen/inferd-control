@@ -31,10 +31,7 @@
      long trie = 0, trie_only = 0, pinned = 0, sess_snaps = 0;
      for (auto& [id, n] : cache.nodes) {
        trie++;
-@@ -2003,6 +2011,7 @@
-                spill->spill_s, spill->restore_s);
-       o += b;
-     }
+@@ -2006,3 +2014,4 @@
 +    if (summary) return o + "}";
      o += ",\"contexts\":[";
      bool first = true;

@@ -10,6 +10,10 @@ struct Settings: Codable, Sendable {
     var agents = 4
     var context = 32768
     var kv = 4
+    var elasticKV: Bool?
+    var kvShared: Int?
+    var kvMinimum: Int?
+    var kvMaximum: Int?
     var kvPrecision = "8-bit"
     var snapshots = 8
     var step = 2048
@@ -48,6 +52,7 @@ struct Saved: Decodable {
     let qsaEngineAvailable: Bool?
     let qsaBudgetLimit: Int?
     let presetAvailable: Bool?
+    let elasticKVAvailable: Bool?
 }
 struct Reply: Decodable { let message: String?; let error: String? }
 struct Models: Decodable { let data: [ModelCard] }
@@ -147,6 +152,19 @@ struct Cache: Decodable {
     let blockTokens: Int
     let snapshots: Int
     let qsaIndexerBudget: Int?
+    let elastic: ElasticLease?
+}
+
+struct ElasticLease: Decodable {
+    let minGib: Double
+    let committedGib: Double
+    let shared: SharedBudget
+}
+
+struct SharedBudget: Decodable {
+    struct Participant: Decodable { let committedGib: Double }
+    let kvBudgetGib: Double
+    let instances: [String: Participant]
 }
 
 struct KVSample: Decodable {
@@ -323,6 +341,7 @@ struct ControlOperation {
     @Published var isError = false
     @Published private(set) var qsaBudgetLimit = 0
     @Published private(set) var presetAvailable = false
+    @Published private(set) var elasticKVAvailable = false
     @Published var tab = "监控"
     @Published var panelVisible = false
     @Published var confirmation: ControlConfirmation?
@@ -495,8 +514,11 @@ struct ControlOperation {
         instances = saved.instances
         qsaBudgetLimit = saved.qsaBudgetLimit ?? (saved.qsaEngineAvailable == true ? 4096 : 0)
         presetAvailable = saved.presetAvailable ?? false
+        elasticKVAvailable = saved.elasticKVAvailable ?? false
         if updateForm {
-            settings = drafts[port] ?? saved.settings
+            var form = drafts[port] ?? saved.settings
+            form.kvShared = saved.settings.kvShared
+            settings = form
             applied = saved.applied
         }
     }
@@ -961,6 +983,34 @@ struct Panel: View {
         }
     }
 
+    var kvPoolOptions: some View {
+        let enabled = Binding(get: { console.settings.elasticKV == true },
+                              set: { console.settings.elasticKV = $0 })
+        return Group {
+            Toggle("加入共享 KV", isOn: enabled)
+                .disabled(!console.elasticKVAvailable && !enabled.wrappedValue)
+            if enabled.wrappedValue {
+                let shared = Binding(get: { console.settings.kvShared ?? console.settings.kv },
+                                     set: { console.settings.kvShared = $0 })
+                let minimum = Binding(get: { console.settings.kvMinimum ?? min(2, shared.wrappedValue) },
+                                      set: { console.settings.kvMinimum = $0 })
+                let maximum = Binding(get: { console.settings.kvMaximum ?? 0 },
+                                      set: { console.settings.kvMaximum = $0 == 0 ? nil : $0 })
+                integer("整机共享总额（GiB）", shared)
+                integer("本实例最低保留（GiB）", minimum)
+                integer("本实例上限（0 = 共享总额）", maximum)
+                Text("共享总额只设一次，其他实例打开开关就会沿用。最低保留默认 2 GiB。")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                integer("独立 KV 缓存池（GiB）", $console.settings.kv)
+            }
+            if !console.elasticKVAvailable {
+                Text("共享 KV 需要 inferd 0.5.6 配套引擎。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
     func pathField(_ hint: String, _ path: Binding<String>) -> some View {
         HStack {
             TextField(hint, text: path).textFieldStyle(.roundedBorder)
@@ -1145,14 +1195,10 @@ struct Panel: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 integer("同时处理的请求", $console.settings.agents)
-                integer("KV 缓存池（GiB）", $console.settings.kv)
+                kvPoolOptions
                 if !console.presetAvailable {
                     kvPrecisionOption
                     Text("同样的缓存池，8-bit 能保留更多上下文。应用并重启所选实例后生效。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                if console.instances.count > 1 {
-                    Text("各实例有独立缓存池，同时运行时共享同一台 Mac 的内存和 GPU。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 integer("基础调度步长（token）", $console.settings.step)
@@ -1243,9 +1289,18 @@ struct Panel: View {
                 if console.model == nil && console.live?.online != true {
                     Text("等待推理服务就绪").foregroundStyle(.secondary)
                 } else if let c = reading.value {
-                    ProgressView(value: Double(min(c.kvRunning + c.kvCachedOnly, c.kvBlocks)), total: Double(max(1, c.kvBlocks)))
-                        .frame(maxWidth: .infinity)
-                    LabeledContent("总容量", value: "\((c.kvBlocks * c.blockTokens).formatted()) token")
+                    if let lease = c.elastic {
+                        let total = lease.shared.kvBudgetGib
+                        let used = lease.shared.instances.values.reduce(0.0) { $0 + $1.committedGib }
+                        ProgressView(value: min(used, total), total: max(1, total))
+                            .frame(maxWidth: .infinity)
+                        LabeledContent("整机共享用量", value: "\(number(used)) / \(number(total)) GiB · \(lease.shared.instances.count) 个实例")
+                        LabeledContent("本实例已分配", value: "\(number(lease.committedGib)) GiB · 保留 \(number(lease.minGib)) GiB")
+                    } else {
+                        ProgressView(value: Double(min(c.kvRunning + c.kvCachedOnly, c.kvBlocks)), total: Double(max(1, c.kvBlocks)))
+                            .frame(maxWidth: .infinity)
+                        LabeledContent("总容量", value: "\((c.kvBlocks * c.blockTokens).formatted()) token")
+                    }
                     LabeledContent("活动 KV", value: "\((c.kvRunning * c.blockTokens).formatted()) token")
                     LabeledContent("可复用前缀", value: "\((c.kvCachedOnly * c.blockTokens).formatted()) token")
                     LabeledContent("快照 · 抢占", value: "\(c.snapshots) · \(c.preempted)")
@@ -1254,8 +1309,12 @@ struct Panel: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 } else {
-                    if let configured = console.applied?.kv, configured > 0 {
-                        LabeledContent("已配置 KV 容量", value: "\(configured) GiB")
+                    if let applied = console.applied {
+                        if applied.elasticKV == true, let shared = applied.kvShared {
+                            LabeledContent("已配置共享总额", value: "\(shared) GiB")
+                        } else if applied.kv > 0 {
+                            LabeledContent("已配置 KV 容量", value: "\(applied.kv) GiB")
+                        }
                     }
                     Text(reading.delayed ? "暂未取得 KV 缓存统计，稍后自动重试" : "正在读取 KV 缓存统计…")
                         .foregroundStyle(.secondary)
@@ -1288,7 +1347,16 @@ struct Panel: View {
                     LabeledContent("已应用 QSA 注意力预算", value: "\(budget.formatted()) token")
                 }
                 if let applied = console.applied, console.model != nil {
-                    LabeledContent("应用设置", value: "\(applied.agents) 路 · \(applied.kv) GiB KV · 步长 \(applied.step)")
+                    if applied.elasticKV == true, let shared = applied.kvShared, let minimum = applied.kvMinimum {
+                        LabeledContent("共享 KV", value: "整机 \(shared) GiB · 本实例保留 \(minimum) GiB")
+                        if let maximum = applied.kvMaximum {
+                            LabeledContent("本实例 KV 上限", value: "\(maximum) GiB")
+                        }
+                        LabeledContent("应用设置", value: "\(applied.agents) 路 · 步长 \(applied.step)")
+                        Button("共享 KV 实时用量") { console.open("/v1/memory") }
+                    } else {
+                        LabeledContent("应用设置", value: "\(applied.agents) 路 · \(applied.kv) GiB KV · 步长 \(applied.step)")
+                    }
                     if let preset = applied.preset, let step = applied.prefillStep {
                         let prio = applied.prefillPrio.map { String($0) } ?? "按引擎"
                         LabeledContent("应用调度", value: "\(preset) · 纯读入 \(step.formatted()) · 门槛 \(prio)")

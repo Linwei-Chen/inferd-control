@@ -97,6 +97,52 @@ class InstanceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 manage.read_port(port)
 
+    def test_second_elastic_instance_inherits_the_shared_total(self):
+        self.add()
+        self.save(8300, kv=28, elasticKV=True)
+        self.save(8301, kv=4, elasticKV=True)
+        self.assertEqual(manage.load(self.state / 'kv-shared.json', None), 28)
+        self.assertNotIn('kvShared', manage.load(manage.profile_path(8301), {})['settings'])
+        target = self.checkpoint('dense')
+        manage.atomic_json(target / 'config.json', {'model_type': 'qwen3_8'})
+        preview = subprocess.CompletedProcess([], 0, f'model     {target}\nengine    ./build/inferd MTP=0\n', '')
+        runner = panel = self.root / 'run.sh'
+        with patch.object(manage, 'launch_paths', return_value=(runner, panel, '0.5.6')), \
+             patch.object(manage, 'run', return_value=preview) as run:
+            for port, fixed in ((8300, 28), (8301, 4)):
+                settings = manage.profile_state(port)['settings'] | {'model': str(target)}
+                self.assertEqual(settings['kv'], fixed)
+                command, env, _ = manage.startup(settings, port=port)
+                self.assertEqual(command[4], 2)
+                self.assertEqual(env['KV_SHARED_GIB'], '28')
+                self.assertEqual(env['KV_MIN_GIB'], '2')
+                self.assertNotIn('KV_MAX_GIB', env)
+                self.assertIn('--kv-shared', run.call_args.args[0])
+            _, env, _ = manage.startup(settings | {'elasticKV': False}, port=8301)
+            self.assertNotIn('ELASTIC_KV', env)
+            self.assertIn('--kv', run.call_args.args[0])
+
+    def test_running_peer_protects_the_total_and_minimums(self):
+        self.add()
+        primary = manage.DEFAULT | {'elasticKV': True, 'kvShared': 28, 'kvMinimum': 22}
+        manage.save_profile(8300, primary, primary, started=True)
+        self.running.side_effect = lambda port: port == 8300
+        with patch.object(manage, 'startup', return_value=([], {}, self.root)):
+            with self.assertRaisesRegex(ValueError, '端口 8300 正使用 28 GiB'):
+                manage.start(primary | {'kvShared': 24, 'kvMinimum': 2}, port=8301)
+            with self.assertRaisesRegex(ValueError, '最低保留量之和'):
+                manage.start(primary | {'kvMinimum': 8}, port=8301)
+        with self.assertRaisesRegex(ValueError, '最低保留须不超过'):
+            manage.elastic_limits(primary | {'kvMaximum': 20})
+
+    def test_reported_lease_accepts_engine_extent_rounding(self):
+        lease = {'extent_gib': 0.5078, 'min_gib': 2.031, 'max_gib': 27.93,
+                 'shared': {'budget_gib': 28}}
+        self.assertTrue(manage.elastic_lease_matches({'elastic': True, 'lease': lease}, 28, 2, None))
+        self.assertFalse(manage.elastic_lease_matches({'elastic': True, 'lease': lease}, 29, 2, None))
+        self.assertFalse(manage.elastic_lease_matches({'elastic': True, 'lease': lease}, 28, 4, None))
+        self.assertFalse(manage.elastic_lease_matches({'elastic': True, 'lease': lease}, 28, 2, 12))
+
     def test_preview_and_spill_namespace(self):
         target = self.checkpoint('dense')
         disk = self.root / 'disk'

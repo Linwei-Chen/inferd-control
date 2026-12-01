@@ -64,6 +64,17 @@ open "$HOME/Applications/Inferd Control.app"
 
 The matching build installs into `~/.local/opt/inferd-0.5.5-panel`. When both 0.5.5 directories are present, the app selects it on the next instance start after current requests finish. The app also supports existing 0.5.3, 0.5.1 and 0.4.5 installations. Leave QSA on **按模型** to use the value stored with the weights. The upstream frontend's `/v1/requests` endpoint reports request stages.
 
+### Optional shared KV with inferd 0.5.6
+
+Follow the install steps above with version `0.5.6` and build the matching engine from that release's source.
+
+```bash
+curl -fL https://github.com/Incept5-AI/inferd/archive/46ecfc12c73e6860e8908c68ca5a0a3e85a24242.tar.gz -o inferd-v0.5.6-source.tar.gz
+zsh build-observability.sh inferd-v0.5.6-source.tar.gz 0.5.6
+```
+
+In **模型与设置 → 上下文与调度**, enable **加入共享 KV**. Set the shared total once. Other Qwen instances use it when they join. Each instance defaults to a 2 GiB minimum, and a cap of 0 lets it request up to the shared total. Instances keep separate ports and cache contents. [Upstream release](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.6) · [Shared KV guide](https://github.com/Incept5-AI/inferd/blob/v0.5.6/docs/SERVING.md#elastic-kv-several-models-on-one-mac)
+
 For existing Qwen profiles, the app applies the saved numerical preset and KV precision. Use the upstream CLI to start the independent GLM Flash, DeepSeek and Hy4 servers or to load GGUF models directly.
 
 Under **模型与设置 → 上下文与调度 → KV 缓存精度**, choose 8-bit (default) or BF16. Each instance applies its own setting on restart. Gemma 4 uses BF16.

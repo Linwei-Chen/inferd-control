@@ -21,6 +21,17 @@ open "$HOME/Applications/Inferd Control.app"
 
 配套引擎安装到 `~/.local/opt/inferd-0.5.5-panel`。两个 0.5.5 目录都就绪后，等当前请求完成，再在控制台启动或重启所选实例即可使用新版。已有 0.5.3、0.5.1 和 0.4.5 安装仍可使用。GLM Flash、DeepSeek、Hy4 专用服务和 GGUF 模型可通过上游命令行启动。
 
+### 可选：inferd 0.5.6 共享 KV
+
+按上面的安装步骤把版本号换成 `0.5.6`，并用本版源码构建配套引擎。控制台在下一次启动实例时选用配套版本。
+
+```bash
+curl -fL https://github.com/Incept5-AI/inferd/archive/46ecfc12c73e6860e8908c68ca5a0a3e85a24242.tar.gz -o inferd-v0.5.6-source.tar.gz
+zsh build-observability.sh inferd-v0.5.6-source.tar.gz 0.5.6
+```
+
+打开「模型与设置 → 上下文与调度 → 加入共享 KV」。共享总额只设一次，其他 Qwen 实例打开开关后沿用。每个实例默认保留 2 GiB，上限留 0 即可按需使用共享额度。各模型仍保留自己的端口和 KV 内容。[上游发行页](https://github.com/Incept5-AI/inferd/releases/tag/v0.5.6) · [共享 KV 文档](https://github.com/Incept5-AI/inferd/blob/v0.5.6/docs/SERVING.md#elastic-kv-several-models-on-one-mac)
+
 控制台默认连接 `http://127.0.0.1:8300/v1`。可以在其他 OpenAI 兼容客户端填入这个地址。支持 Zcode 的可选同步功能，需先创建 ID 为 `inferd-local` 的本地供应商。
 
 ## 使用
